@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -34,6 +35,7 @@ const QUESTION_TYPE_LABELS: Record<QuizQuestion['type'], string> = {
 
 interface QuizTabProps {
   quiz?: QuizState;
+  isQuizStale?: boolean;
   isGenerating: boolean;
   error: PlainErrorDetail | null;
   onGenerateQuiz: (count: number, difficulty: QuizDifficulty, wrongTopics?: string[]) => void;
@@ -47,6 +49,7 @@ interface QuizTabProps {
 
 export function QuizTab({
   quiz,
+  isQuizStale = false,
   isGenerating,
   error,
   onGenerateQuiz,
@@ -152,6 +155,32 @@ export function QuizTab({
 
   return (
     <div className="space-y-6">
+      {isQuizStale && quiz && (
+        <div
+          role="status"
+          className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-4 py-3 flex flex-wrap items-center gap-2 text-xs sm:text-sm text-amber-950 dark:text-amber-200"
+        >
+          <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+          <span>逐字稿已補上新的片段，目前的考題是舊版本。</span>
+          <button
+            type="button"
+            disabled={isGenerating}
+            onClick={() => onGenerateQuiz(count, difficulty)}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold bg-amber-600 hover:bg-amber-700 text-white disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+          >
+            {isGenerating ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <RefreshCw className="w-3.5 h-3.5" />
+            )}
+            重新出題
+          </button>
+          <span className="text-amber-800 dark:text-amber-300">
+            （會清除目前作答紀錄）
+          </span>
+        </div>
+      )}
+
       {/* 題數、難易度與模式控制列 */}
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">

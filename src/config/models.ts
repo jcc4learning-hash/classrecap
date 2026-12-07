@@ -28,11 +28,32 @@ export const APP_CONFIG = {
   /** 單次 API 呼叫逾時時間（毫秒，3 分鐘） */
   API_TIMEOUT_MS: 180_000,
 
+  /** 單一段落背景轉錄總逾時上限（毫秒，15 分鐘，含所有重試） */
+  SEGMENT_JOB_TIMEOUT_MS: 15 * 60 * 1000,
+
+  /** 前端輪詢轉錄背景工作狀態間隔（毫秒，3 秒） */
+  JOB_POLL_INTERVAL_MS: 3_000,
+
+  /** 伺服器音檔與分塊上傳暫存保留時間（毫秒，6 小時） */
+  SESSION_TTL_MS: 6 * 60 * 60 * 1000,
+
+  /** 伺服器定期清理檢查間隔（毫秒，10 分鐘） */
+  CLEANUP_INTERVAL_MS: 10 * 60 * 1000,
+
+  /** 已完成或失敗之背景轉錄工作保留時間（毫秒，30 分鐘） */
+  COMPLETED_JOB_TTL_MS: 30 * 60 * 1000,
+
+  /** 單次處理流程遇伺服器暫存過期時，最多自動重傳次數 */
+  MAX_AUTO_REUPLOADS: 2,
+
   /** API 呼叫最大自動重試次數（指數退避 + 隨機抖動） */
   MAX_RETRIES: 5,
 
   /** 單次分塊上傳大小（8 MB，避免超過 Cloud Run 單次請求 32 MB 上限） */
   UPLOAD_CHUNK_BYTES: 8 * 1024 * 1024,
+
+  /** 考題與批判性思考分析使用的逐字稿與重點組合上限字元數 */
+  ANALYSIS_CONTEXT_MAX_CHARS: 200_000,
 
   /** 支援上傳的音訊副檔名 */
   SUPPORTED_EXTENSIONS: ['mp3', 'm4a', 'wav', 'aac', 'ogg', 'flac'] as const,

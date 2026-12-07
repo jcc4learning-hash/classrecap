@@ -1,8 +1,10 @@
 import type {
+  LectureSession,
   PlainErrorDetail,
   QuizAttempt,
   QuizQuestion,
   SegmentTask,
+  SummaryData,
   TopicGroup,
   TranscriptUtterance,
 } from '../types/lecture';
@@ -39,6 +41,47 @@ export function calculateUploadChunks(
     index += 1;
   }
   return chunks;
+}
+
+/**
+ * 比對重新上傳音檔與原紀錄音檔長度是否差距超過容許秒數（預設 2 秒）
+ */
+export function isAudioDurationMismatch(
+  originalSeconds: number,
+  newSeconds: number,
+  toleranceSeconds = 2,
+): boolean {
+  if (
+    !Number.isFinite(originalSeconds) ||
+    originalSeconds <= 0 ||
+    !Number.isFinite(newSeconds) ||
+    newSeconds <= 0
+  ) {
+    return false;
+  }
+  return Math.abs(newSeconds - originalSeconds) > toleranceSeconds;
+}
+
+/**
+ * 產生同一個 serverSessionId 與片段範圍的去重工作鍵值
+ */
+export function buildSegmentJobDedupKey(
+  serverSessionId: string,
+  fetchStartSeconds: number,
+  fetchEndSeconds: number,
+): string {
+  return `${serverSessionId}:${Math.round(fetchStartSeconds)}:${Math.round(fetchEndSeconds)}`;
+}
+
+/**
+ * 判斷暫存項目或已完成工作是否超過保留時間
+ */
+export function isExpiredByAge(
+  timestampMs: number,
+  nowMs: number,
+  ttlMs: number,
+): boolean {
+  return nowMs - timestampMs > ttlMs;
 }
 
 /**
@@ -215,12 +258,15 @@ export function groupUtterancesByTopic(utterances: TranscriptUtterance[]): Topic
 }
 
 /**
- * 計算預估剩餘秒數：取最近最多 3 段加權平均耗時（權重 1, 2, 3）× 剩餘段數
- * 若尚無任何完成段落，回傳 null（顯示「估算中…」）
+ * 計算預估剩餘秒數：取最近最多 3 段加權平均耗時（權重 1, 2, 3）
+ * - 若尚無任何完成段落，回傳 null（顯示「估算中…」）。
+ * - 若傳入目前正在處理段落的已耗時間（currentSegmentElapsedMs），
+ *   當已耗時間超過平均時，該段不再算入整段平均時間（剩餘貢獻為 0）。
  */
 export function estimateRemainingSeconds(
   completedDurationsMs: number[],
   remainingCount: number,
+  currentSegmentElapsedMs = 0,
 ): number | null {
   if (remainingCount <= 0) return 0;
   if (!completedDurationsMs.length) return null;
@@ -236,16 +282,125 @@ export function estimateRemainingSeconds(
   });
 
   const avgMs = weightedSum / totalWeight;
-  return Math.max(1, Math.round((avgMs * remainingCount) / 1000));
+  const elapsed = Math.max(0, currentSegmentElapsedMs);
+  const currentSegRemainingMs = Math.max(0, avgMs - elapsed);
+  const queuedRemainingMs = Math.max(0, remainingCount - 1) * avgMs;
+  const totalMs = currentSegRemainingMs + queuedRemainingMs;
+
+  if (totalMs <= 0) return 0;
+  return Math.max(1, Math.round(totalMs / 1000));
 }
 
-export function formatRemainingTimeZh(seconds: number | null): string {
+export function formatRemainingTimeZh(
+  seconds: number | null,
+  hasRemainingWork = true,
+): string {
   if (seconds === null) return '估算中…';
-  if (seconds <= 0) return '即將完成';
+  if (seconds <= 0) {
+    return hasRemainingWork ? '比預期久，仍在處理中…' : '即將完成';
+  }
   const mins = Math.floor(seconds / 60);
   const secs = seconds % 60;
   if (mins === 0) return `約 ${secs} 秒`;
   return `約 ${mins} 分 ${String(secs).padStart(2, '0')} 秒`;
+}
+
+export type PostAnalysisStage = 'summary' | 'quiz' | 'critical';
+
+const POST_ANALYSIS_STAGE_LABELS: Record<PostAnalysisStage, string> = {
+  summary: '整理重點',
+  quiz: '出題',
+  critical: '批判性思考',
+};
+
+/**
+ * 依尚未執行的後續分析階段與已完成階段的實際耗時，估算仍需秒數（每階段預設 60 秒）
+ */
+export function estimatePostAnalysisRemainingSeconds(
+  pendingStages: PostAnalysisStage[],
+  actualDurationsMs: Partial<Record<PostAnalysisStage, number>>,
+  defaultPerStageSeconds = 60,
+): number {
+  if (!pendingStages.length) return 0;
+  const observedMs = Object.values(actualDurationsMs).filter(
+    (ms): ms is number => typeof ms === 'number' && Number.isFinite(ms) && ms > 0,
+  );
+  const perStageSeconds =
+    observedMs.length > 0
+      ? Math.max(
+          1,
+          Math.round(
+            observedMs.reduce((sum, ms) => sum + ms, 0) / observedMs.length / 1000,
+          ),
+        )
+      : defaultPerStageSeconds;
+  return pendingStages.length * perStageSeconds;
+}
+
+export function formatPostAnalysisEstimateZh(
+  pendingStages: PostAnalysisStage[],
+  actualDurationsMs: Partial<Record<PostAnalysisStage, number>>,
+  defaultPerStageSeconds = 60,
+): string | null {
+  if (!pendingStages.length) return null;
+  const totalSec = estimatePostAnalysisRemainingSeconds(
+    pendingStages,
+    actualDurationsMs,
+    defaultPerStageSeconds,
+  );
+  const names = pendingStages.map((s) => POST_ANALYSIS_STAGE_LABELS[s]);
+  const joinedNames =
+    names.length === 1
+      ? names[0]
+      : `${names.slice(0, -1).join('、')}與${names[names.length - 1]}`;
+
+  let durationText: string;
+  if (totalSec < 60) {
+    durationText = `約 ${totalSec} 秒`;
+  } else if (totalSec % 60 === 0) {
+    durationText = `約 ${totalSec / 60} 分鐘`;
+  } else {
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    durationText = `約 ${mins} 分 ${String(secs).padStart(2, '0')} 秒`;
+  }
+
+  return `之後還需要${joinedNames}，預估${durationText}`;
+}
+
+export interface ServerHealthStatus {
+  ffmpeg: boolean;
+  ffprobe: boolean;
+  hasApiKey: boolean;
+}
+
+/**
+ * 檢查伺服器健康狀態，回傳給首頁的白話警告訊息；全部正常時回傳 null
+ */
+export function buildHealthWarningMessage(
+  health: ServerHealthStatus | null | undefined,
+): { missingItems: string[]; message: string } | null {
+  if (!health) return null;
+  const missingItems: string[] = [];
+  if (!health.ffmpeg) missingItems.push('音訊切段工具（ffmpeg）');
+  if (!health.ffprobe) missingItems.push('音訊長度解析工具（ffprobe）');
+  if (!health.hasApiKey) missingItems.push('Gemini API 金鑰（GEMINI_API_KEY）');
+
+  if (!missingItems.length) return null;
+
+  const missingText = missingItems.join('、');
+  const impact =
+    !health.ffmpeg || !health.ffprobe
+      ? '這將導致系統無法解析音檔長度或切段處理音檔，上傳後會立即失敗。'
+      : '這將導致系統無法呼叫 AI 模型轉錄與分析音檔。';
+  const guidance = !health.hasApiKey
+    ? '請至 AI Studio 左側「Settings > Secrets」設定 GEMINI_API_KEY；若缺少音訊工具，請檢查伺服器 ffmpeg／ffmpeg-static 環境並重新啟動。'
+    : '請檢查伺服器系統 ffmpeg／ffprobe 或內建套件安裝狀態後重新啟動伺服器。';
+
+  return {
+    missingItems,
+    message: `伺服器目前缺少：${missingText}。${impact}${guidance}`,
+  };
 }
 
 /**
@@ -315,6 +470,231 @@ export function calculateQuizStats(
 }
 
 /**
+ * 將逐字稿陣列格式化為帶時間與說話者的純文字
+ */
+export function formatTranscriptForAnalysis(utterances: TranscriptUtterance[]): string {
+  return utterances
+    .map(
+      (u) =>
+        `[${Math.floor(u.startSeconds)}s | ${secondsToHms(u.startSeconds)}] (${u.topic}) ${u.speaker}：${u.text}`,
+    )
+    .join('\n');
+}
+
+/**
+ * 將重點整理物件格式化為完整文字（大綱、核心重點、名詞解釋、老師提醒）
+ */
+export function formatSummaryForAnalysis(
+  summary: SummaryData | null | undefined,
+): string {
+  if (!summary) return '';
+  const parts: string[] = [];
+
+  if (summary.oneSentenceSummary) {
+    parts.push(`一句話總結：${summary.oneSentenceSummary}`);
+  }
+
+  if (summary.outline?.length) {
+    parts.push(
+      '【本堂課大綱】\n' +
+        summary.outline
+          .map((o) => `- [${secondsToHms(o.startSeconds)}] ${o.topic}：${o.summary}`)
+          .join('\n'),
+    );
+  }
+
+  if (summary.keyPoints?.length) {
+    parts.push(
+      '【核心重點】\n' +
+        summary.keyPoints
+          .map((k) => `- [${secondsToHms(k.startSeconds)}] ${k.point}`)
+          .join('\n'),
+    );
+  }
+
+  if (summary.glossary?.length) {
+    parts.push(
+      '【名詞解釋】\n' +
+        summary.glossary
+          .map((g) => `- ${g.term} [${secondsToHms(g.startSeconds)}]：${g.definition}`)
+          .join('\n'),
+    );
+  }
+
+  if (summary.teacherReminders?.length) {
+    parts.push(
+      '【老師強調提醒】\n' +
+        summary.teacherReminders
+          .map((r) => `- （${r.category}）[${secondsToHms(r.startSeconds)}] ${r.text}`)
+          .join('\n'),
+    );
+  }
+
+  return parts.join('\n\n');
+}
+
+/**
+ * 建置供「模擬考題」與「批判性思考」使用的課程語境：
+ * - 逐字稿格式化後若不超過 maxChars，完整使用不截斷。
+ * - 若超過 maxChars，保留完整重點整理（大綱、核心重點、名詞解釋、老師提醒），
+ *   並把整堂課依時間均分成多個區段，各區段取開頭一部分依時間組合，區段間標示「（此處省略）」。
+ */
+export function buildAnalysisContext(
+  utterances: TranscriptUtterance[],
+  summary: SummaryData | null | undefined,
+  maxChars: number,
+): string {
+  const sorted = [...utterances].sort((a, b) => a.startSeconds - b.startSeconds);
+  const fullTranscript = formatTranscriptForAnalysis(sorted);
+  const summaryText = formatSummaryForAnalysis(summary);
+  const summaryBlock = summaryText ? `【課堂重點整理】\n${summaryText}\n\n` : '';
+
+  if (fullTranscript.length <= maxChars) {
+    return `${summaryBlock}【完整課堂逐字稿】\n${fullTranscript}`.trim();
+  }
+
+  const separator = '\n（此處省略）\n';
+  const header = '【課堂逐字稿（依時間分段抽樣，完整涵蓋前、中、後段）】\n';
+  const remainingBudget = Math.max(
+    300,
+    maxChars - summaryBlock.length - header.length,
+  );
+
+  // 依時間均分為多個區段（至少 3 段以涵蓋前、中、後）
+  const minSec = sorted[0]?.startSeconds ?? 0;
+  const maxSec = sorted[sorted.length - 1]?.startSeconds ?? 0;
+  const timeSpan = maxSec - minSec;
+  const bucketCount = Math.min(
+    10,
+    Math.max(3, Math.ceil(fullTranscript.length / 25_000)),
+  );
+
+  const buckets: TranscriptUtterance[][] = Array.from({ length: bucketCount }, () => []);
+
+  if (timeSpan > 0) {
+    const bucketWidth = timeSpan / bucketCount;
+    for (const u of sorted) {
+      const rawIdx = Math.floor((u.startSeconds - minSec) / bucketWidth);
+      const idx = Math.min(bucketCount - 1, Math.max(0, rawIdx));
+      buckets[idx].push(u);
+    }
+  } else {
+    const perSlice = Math.max(1, Math.ceil(sorted.length / bucketCount));
+    for (let i = 0; i < sorted.length; i++) {
+      const idx = Math.min(bucketCount - 1, Math.floor(i / perSlice));
+      buckets[idx].push(sorted[i]);
+    }
+  }
+
+  const nonEmptyBuckets = buckets.filter((b) => b.length > 0);
+  const sepOverhead = Math.max(0, nonEmptyBuckets.length - 1) * separator.length;
+  const perBucketMax = Math.max(
+    80,
+    Math.floor((remainingBudget - sepOverhead) / Math.max(1, nonEmptyBuckets.length)),
+  );
+
+  const sampledBlocks: string[] = [];
+  let hadOmission = false;
+
+  for (const bucket of nonEmptyBuckets) {
+    const lines: string[] = [];
+    let len = 0;
+    let omittedInBucket = false;
+
+    for (const u of bucket) {
+      const line = `[${Math.floor(u.startSeconds)}s | ${secondsToHms(u.startSeconds)}] (${u.topic}) ${u.speaker}：${u.text}`;
+      const nextLen = len + (lines.length > 0 ? 1 : 0) + line.length;
+      if (nextLen <= perBucketMax) {
+        lines.push(line);
+        len = nextLen;
+      } else if (lines.length === 0) {
+        lines.push(line.slice(0, perBucketMax));
+        omittedInBucket = true;
+        break;
+      } else {
+        omittedInBucket = true;
+        break;
+      }
+    }
+
+    if (omittedInBucket) {
+      hadOmission = true;
+    }
+    sampledBlocks.push(lines.join('\n'));
+  }
+
+  const joinedSamples =
+    sampledBlocks.length > 1
+      ? sampledBlocks.join(separator)
+      : hadOmission
+        ? `${sampledBlocks[0] || ''}${separator}`
+        : sampledBlocks[0] || '';
+
+  return `${summaryBlock}${header}${joinedSamples}`.trim();
+}
+
+export function countCompletedSegments(segments: SegmentTask[]): number {
+  return segments.filter((s) => s.status === 'done').length;
+}
+
+export interface AnalysisStalenessResult {
+  completedSegments: number;
+  summaryNeedsRegenerate: boolean;
+  quizNeedsAutoRegenerate: boolean;
+  quizShowStaleBanner: boolean;
+  criticalNeedsRegenerate: boolean;
+}
+
+/**
+ * 判斷三項分析結果是否已過期：
+ * - 若舊版資料沒有 analysisBasis，視為「不確定」，回傳不自動重跑、不標示過期。
+ * - 若某項尚未產生，需要自動產生。
+ * - 若 analysisBasis 紀錄的完成片段數 < 目前已完成片段數，則視為過期：
+ *   - 重點整理、批判性思考：自動重跑。
+ *   - 模擬考題：若尚未作答則自動重跑；若已有作答紀錄則保留舊題並顯示過期提示。
+ */
+export function getAnalysisStaleness(
+  session: Pick<
+    LectureSession,
+    'segments' | 'summary' | 'quiz' | 'criticalThinking' | 'analysisBasis'
+  >,
+): AnalysisStalenessResult {
+  const completedSegments = countCompletedSegments(session.segments);
+  const basis = session.analysisBasis;
+
+  const isStale = (basisCount: number | undefined, exists: boolean): boolean => {
+    if (!exists) return false;
+    if (typeof basisCount !== 'number') return false;
+    return basisCount < completedSegments;
+  };
+
+  const summaryNeedsRegenerate =
+    !session.summary || isStale(basis?.summaryCompletedSegments, true);
+
+  const criticalNeedsRegenerate =
+    !session.criticalThinking ||
+    isStale(basis?.criticalThinkingCompletedSegments, true);
+
+  const quizExists = Boolean(session.quiz);
+  const quizIsStale = isStale(basis?.quizCompletedSegments, quizExists);
+  const hasQuizAttempts = Boolean(
+    session.quiz && Object.keys(session.quiz.attempts || {}).length > 0,
+  );
+
+  const quizNeedsAutoRegenerate =
+    !quizExists || (quizIsStale && !hasQuizAttempts);
+  const quizShowStaleBanner = quizExists && quizIsStale && hasQuizAttempts;
+
+  return {
+    completedSegments,
+    summaryNeedsRegenerate,
+    quizNeedsAutoRegenerate,
+    quizShowStaleBanner,
+    criticalNeedsRegenerate,
+  };
+}
+
+/**
  * 檢驗客觀題（單選、複選、填充）是否答對
  */
 export function gradeObjectiveQuestion(
@@ -361,6 +741,18 @@ export function mapErrorToPlainChinese(input: {
   const stageText = input.stage || '處理課堂錄音';
   const rangePrefix = input.segmentRange ? `${input.segmentRange} ` : '';
   const timestamp = new Date().toLocaleString('zh-TW', { hour12: false });
+
+  if (code === 'SESSION_EXPIRED') {
+    return {
+      whatHappened: `${rangePrefix}${stageText}時，伺服器暫存音檔或工作紀錄已過期`,
+      possibleCause: '伺服器在重新啟動或暫存超過保留時間後，已清除記憶體中的音檔與工作紀錄。',
+      suggestedAction: '系統會自動嘗試從瀏覽器暫存重新上傳原音檔並接續處理；若仍無法繼續，請重新掛載或選擇原先同一個音檔。',
+      code: 'SESSION_EXPIRED',
+      timestamp,
+      segmentRange: input.segmentRange,
+      rawMessage: msg,
+    };
+  }
 
   if (input.status === 413 || lower.includes('413') || lower.includes('payload too large')) {
     return {
@@ -435,6 +827,24 @@ export function mapErrorToPlainChinese(input: {
       possibleCause: '課堂討論內容可能包含敏感詞彙（例如醫學、法律、歷史或社會衝突案例），誤觸安全偵測。',
       suggestedAction: '系統已自動切換為較寬鬆的學術轉錄提示詞重試；若仍被擋下，可先保留其餘已完成段落繼續產生重點整理。',
       code: 'SAFETY_BLOCKED',
+      timestamp,
+      segmentRange: input.segmentRange,
+      rawMessage: msg,
+    };
+  }
+
+  if (
+    code === 'FFMPEG_MISSING' ||
+    lower.includes('ffmpeg_missing') ||
+    lower.includes('enoent')
+  ) {
+    return {
+      whatHappened: `${rangePrefix}${stageText}失敗：伺服器缺少音訊處理工具（ffmpeg／ffprobe）`,
+      possibleCause:
+        '伺服器找不到可執行的 ffmpeg 或 ffprobe 程式（系統錯誤 ENOENT），因此無法讀取或切割音檔。',
+      suggestedAction:
+        '請確認伺服器已安裝系統 ffmpeg／ffprobe，或檢查 ffmpeg-static 與 ffprobe-static 套件是否完整後重新啟動伺服器。',
+      code: 'FFMPEG_MISSING',
       timestamp,
       segmentRange: input.segmentRange,
       rawMessage: msg,

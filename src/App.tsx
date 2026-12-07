@@ -6,8 +6,6 @@ import {
   FileDown,
   FileText,
   GraduationCap,
-  Moon,
-  Sun,
   X,
 } from 'lucide-react';
 import { APP_CONFIG } from './config/models';
@@ -20,9 +18,17 @@ import type {
   SegmentTask,
 } from './types/lecture';
 import {
+  countCompletedSegments,
+  estimatePostAnalysisRemainingSeconds,
   estimateRemainingSeconds,
+  formatPostAnalysisEstimateZh,
+  getAnalysisStaleness,
+  isAudioDurationMismatch,
   mapErrorToPlainChinese,
   mergeSegmentTranscripts,
+  secondsToHms,
+  type PostAnalysisStage,
+  type ServerHealthStatus,
 } from './utils/lectureLogic';
 import {
   deleteSessionFromDb,
@@ -40,6 +46,7 @@ import {
   ApiClientError,
   critiqueSocraticApi,
   deleteServerAudioSession,
+  fetchServerHealthApi,
   generateCriticalThinkingApi,
   generateQuizApi,
   generateSummaryApi,
@@ -56,30 +63,8 @@ import { CriticalThinkingTab } from './components/CriticalThinkingTab';
 import { PrintableReport, type PdfExportScope } from './components/PrintableReport';
 
 type WorkspaceTab = 'transcript' | 'summary' | 'quiz' | 'critical';
-type FontScale = 'sm' | 'md' | 'lg';
-
-const FONT_SCALE_CLASS: Record<FontScale, string> = {
-  sm: 'text-sm',
-  md: 'text-base',
-  lg: 'text-lg',
-};
 
 export default function App() {
-  const [darkMode, setDarkMode] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem('lecture_dark_mode') === '1';
-    } catch {
-      return false;
-    }
-  });
-  const [fontScale, setFontScale] = useState<FontScale>(() => {
-    try {
-      const saved = localStorage.getItem('lecture_font_scale') as FontScale | null;
-      return saved && ['sm', 'md', 'lg'].includes(saved) ? saved : 'md';
-    } catch {
-      return 'md';
-    }
-  });
 
   const [view, setView] = useState<'home' | 'workspace'>('home');
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('transcript');
@@ -90,6 +75,8 @@ export default function App() {
 
   const [isProcessing, setIsProcessing] = useState(false);
   const [etaSeconds, setEtaSeconds] = useState<number | null>(null);
+  const [postAnalysisNote, setPostAnalysisNote] = useState<string | null>(null);
+  const [serverHealth, setServerHealth] = useState<ServerHealthStatus | null>(null);
 
   // 分頁按需生成狀態
   const [isGenSummary, setIsGenSummary] = useState(false);
@@ -113,26 +100,7 @@ export default function App() {
 
   const sessionRef = useRef<LectureSession | null>(null);
   sessionRef.current = activeSession;
-
-  // 套用深色模式
-  useEffect(() => {
-    const root = document.documentElement;
-    if (darkMode) root.classList.add('dark');
-    else root.classList.remove('dark');
-    try {
-      localStorage.setItem('lecture_dark_mode', darkMode ? '1' : '0');
-    } catch {
-      // ignore
-    }
-  }, [darkMode]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem('lecture_font_scale', fontScale);
-    } catch {
-      // ignore
-    }
-  }, [fontScale]);
+  const activeSegmentStartedAtRef = useRef<number | null>(null);
 
   // 處理期間防止誤關分頁
   useEffect(() => {
@@ -145,13 +113,25 @@ export default function App() {
     return () => window.removeEventListener('beforeunload', handler);
   }, [isProcessing]);
 
-  // 每秒倒數更新預估剩餘時間
+  // 每秒倒數更新預估剩餘時間（進行中段落若已超時不重算整段平均；歸零時顯示「比預期久，仍在處理中…」）
   useEffect(() => {
     if (!isProcessing) return;
     const timer = setInterval(() => {
+      const current = sessionRef.current;
+      if (current?.status === 'transcribing' && activeSegmentStartedAtRef.current !== null) {
+        const doneDurations = current.segments
+          .filter((s) => s.status === 'done' && typeof s.durationMs === 'number')
+          .map((s) => s.durationMs!);
+        const remaining = current.segments.filter(
+          (s) => s.status === 'pending' || s.status === 'processing',
+        ).length;
+        const elapsedMs = Date.now() - activeSegmentStartedAtRef.current;
+        setEtaSeconds(estimateRemainingSeconds(doneDurations, remaining, elapsedMs));
+        return;
+      }
       setEtaSeconds((prev) => {
         if (prev === null) return null;
-        return Math.max(1, prev - 1);
+        return Math.max(0, prev - 1);
       });
     }, 1000);
     return () => clearInterval(timer);
@@ -205,9 +185,12 @@ export default function App() {
     setView('workspace');
   }, [attachAudioUrl, refreshHistory]);
 
-  // 初次載入讀取歷史紀錄，若帶 ?autostart=1 自動進入範例工作區
+  // 初次載入讀取歷史紀錄與伺服器環境健康狀態，若帶 ?autostart=1 自動進入範例工作區
   useEffect(() => {
     refreshHistory();
+    fetchServerHealthApi().then((health) => {
+      if (health) setServerHealth(health);
+    });
     const params = new URLSearchParams(window.location.search);
     if (params.get('autostart') === '1') {
       handleLoadDemo();
@@ -265,6 +248,149 @@ export default function App() {
     if (!activeSession) return;
     await saveAudioBlobToDb(activeSession.id, file);
     attachAudioUrl(file);
+    setUploadError(null);
+    if (
+      activeSession.error?.code === 'AUDIO_BLOB_MISSING' ||
+      activeSession.error?.code === 'AUDIO_DURATION_MISMATCH' ||
+      activeSession.serverSessionId
+    ) {
+      await persistAndSetSession({
+        ...activeSession,
+        serverSessionId: undefined,
+        error: undefined,
+        stageLabel: '已重新掛載本機音檔，可點擊「只重跑失敗片段」繼續處理',
+      });
+    }
+  };
+
+  /**
+   * 確保伺服器端有有效的暫存音檔；若 serverSessionId 遺失或過期，
+   * 從 IndexedDB 取出原音檔自動重新上傳並比對音檔長度（容許誤差 ±2 秒）。
+   */
+  const ensureServerAudio = async (
+    session: LectureSession,
+  ): Promise<LectureSession | null> => {
+    const blob = await getAudioBlobFromDb(session.id);
+    if (!blob) {
+      const missingErr: PlainErrorDetail = {
+        whatHappened: '找不到瀏覽器暫存的原始音檔，無法自動重新上傳至伺服器',
+        possibleCause:
+          '瀏覽器本機暫存可能曾被清除，或此筆歷史紀錄當時未保留原始音訊檔案。',
+        suggestedAction:
+          '請點擊下方的「重新選擇原音檔以接續處理」（或前往「目前筆記」上方音檔播放器點擊「重新掛載本機音檔」），選擇原先同一個音檔後即可繼續重跑失敗片段。',
+        code: 'AUDIO_BLOB_MISSING',
+        timestamp: new Date().toLocaleString('zh-TW', { hour12: false }),
+      };
+      setUploadError(missingErr);
+      const resetSegments: SegmentTask[] = session.segments.map((s) =>
+        s.status === 'processing' ? { ...s, status: 'failed', error: missingErr } : s,
+      );
+      await persistAndSetSession({
+        ...session,
+        serverSessionId: undefined,
+        segments: resetSegments,
+        status: session.transcript.length > 0 ? 'partial_failed' : 'failed',
+        stageLabel: '找不到本機音檔，請重新選擇原音檔以接續處理',
+        error: missingErr,
+      });
+      return null;
+    }
+
+    const file =
+      blob instanceof File
+        ? blob
+        : new File([blob], session.fileName || 'lecture-audio.mp3', {
+            type: session.mimeType || blob.type || 'audio/mpeg',
+          });
+
+    setUploadError(null);
+    setActiveSession((prev) =>
+      prev && prev.id === session.id
+        ? {
+            ...prev,
+            status: 'uploading',
+            uploadPercent: 0,
+            error: undefined,
+            stageLabel: '伺服器暫存已過期，正在自動重新上傳音檔（0%）',
+          }
+        : prev,
+    );
+
+    try {
+      const uploadRes = await uploadAudioWithProgress(file, (pct) => {
+        setActiveSession((prev) =>
+          prev && prev.id === session.id
+            ? {
+                ...prev,
+                status: 'uploading',
+                uploadPercent: pct,
+                stageLabel:
+                  pct < 100
+                    ? `伺服器暫存已過期，正在自動重新上傳音檔（${pct}%）`
+                    : '伺服器暫存已過期，正在重新解析音檔就緒…',
+              }
+            : prev,
+        );
+      });
+
+      if (isAudioDurationMismatch(session.durationSeconds, uploadRes.durationSeconds, 2)) {
+        deleteServerAudioSession(uploadRes.serverSessionId);
+        const mismatchErr: PlainErrorDetail = {
+          whatHappened: '音檔與原先不同，時間戳可能對不上',
+          possibleCause: `原本分析的音檔長度為 ${secondsToHms(session.durationSeconds)}，但這次重新上傳的音檔長度為 ${secondsToHms(uploadRes.durationSeconds)}，差距超過 2 秒，代表可能誤選了不同錄音或經剪輯過的版本。`,
+          suggestedAction:
+            '系統已停止接續處理，請重新選擇並掛載原先那一份完整的上課錄音檔後再重試。',
+          code: 'AUDIO_DURATION_MISMATCH',
+          timestamp: new Date().toLocaleString('zh-TW', { hour12: false }),
+        };
+        setUploadError(mismatchErr);
+        const resetSegments: SegmentTask[] = session.segments.map((s) =>
+          s.status === 'processing' ? { ...s, status: 'failed', error: mismatchErr } : s,
+        );
+        await persistAndSetSession({
+          ...session,
+          serverSessionId: undefined,
+          segments: resetSegments,
+          status: session.transcript.length > 0 ? 'partial_failed' : 'failed',
+          stageLabel: '音檔與原先不同，已停止接續處理',
+          error: mismatchErr,
+        });
+        return null;
+      }
+
+      const refreshed: LectureSession = {
+        ...session,
+        serverSessionId: uploadRes.serverSessionId,
+        uploadPercent: 100,
+        status: 'transcribing',
+        error: undefined,
+        stageLabel: '音檔已重新上傳就緒，繼續分段轉錄…',
+      };
+      await persistAndSetSession(refreshed);
+      return refreshed;
+    } catch (err) {
+      const plain =
+        err instanceof ApiClientError
+          ? err.plainError
+          : mapErrorToPlainChinese({
+              message: (err as Error)?.message,
+              stage: '自動重新上傳音檔',
+              fileNameHint: session.fileName,
+            });
+      setUploadError(plain);
+      const resetSegments: SegmentTask[] = session.segments.map((s) =>
+        s.status === 'processing' ? { ...s, status: 'failed', error: plain } : s,
+      );
+      await persistAndSetSession({
+        ...session,
+        serverSessionId: undefined,
+        segments: resetSegments,
+        status: session.transcript.length > 0 ? 'partial_failed' : 'failed',
+        stageLabel: '自動重新上傳音檔失敗',
+        error: plain,
+      });
+      return null;
+    }
   };
 
   // 執行指定分段列表的轉錄與後續分析流程
@@ -274,80 +400,171 @@ export default function App() {
   ) => {
     setIsProcessing(true);
     let working = { ...initialSession };
+    let autoReuploadCount = 0;
+    const actualPostDurationsMs: Partial<Record<PostAnalysisStage, number>> = {};
 
-    const updateEta = (segs: SegmentTask[]) => {
+    const getPlannedPostStages = (sess: LectureSession): PostAnalysisStage[] => {
+      const expectedCompleted =
+        countCompletedSegments(sess.segments) +
+        sess.segments.filter((s) => s.status === 'pending' || s.status === 'processing').length;
+      const stages: PostAnalysisStage[] = [];
+      if (
+        !sess.summary ||
+        (typeof sess.analysisBasis?.summaryCompletedSegments === 'number' &&
+          sess.analysisBasis.summaryCompletedSegments < expectedCompleted)
+      ) {
+        stages.push('summary');
+      }
+      if (
+        !sess.quiz ||
+        (typeof sess.analysisBasis?.quizCompletedSegments === 'number' &&
+          sess.analysisBasis.quizCompletedSegments < expectedCompleted &&
+          Object.keys(sess.quiz.attempts || {}).length === 0)
+      ) {
+        stages.push('quiz');
+      }
+      if (
+        !sess.criticalThinking ||
+        (typeof sess.analysisBasis?.criticalThinkingCompletedSegments === 'number' &&
+          sess.analysisBasis.criticalThinkingCompletedSegments < expectedCompleted)
+      ) {
+        stages.push('critical');
+      }
+      return stages;
+    };
+
+    const updateEta = (segs: SegmentTask[], elapsedMs = 0) => {
       const doneDurations = segs
         .filter((s) => s.status === 'done' && typeof s.durationMs === 'number')
         .map((s) => s.durationMs!);
       const remaining = segs.filter(
         (s) => s.status === 'pending' || s.status === 'processing',
       ).length;
-      setEtaSeconds(estimateRemainingSeconds(doneDurations, remaining));
+      setEtaSeconds(estimateRemainingSeconds(doneDurations, remaining, elapsedMs));
     };
 
     updateEta(working.segments);
+    setPostAnalysisNote(
+      formatPostAnalysisEstimateZh(getPlannedPostStages(working), actualPostDurationsMs),
+    );
 
     for (const idx of targetIndices) {
       const seg = working.segments[idx];
-      const serverSessionId = working.serverSessionId;
-      if (!seg || !serverSessionId) continue;
+      if (!seg) continue;
 
-      working = {
-        ...working,
-        status: 'transcribing',
-        stageLabel: `第 ${idx + 1} / ${working.segments.length} 段轉錄中（Files API 輪詢就緒後轉錄）`,
-        segments: working.segments.map((s) =>
-          s.index === idx ? { ...s, status: 'processing', error: undefined } : s,
-        ),
-      };
-      await persistAndSetSession(working);
+      while (true) {
+        if (!working.serverSessionId) {
+          if (autoReuploadCount >= APP_CONFIG.MAX_AUTO_REUPLOADS) {
+            const expiredErr = mapErrorToPlainChinese({
+              status: 404,
+              code: 'SESSION_EXPIRED',
+              stage: '轉錄',
+              segmentRange: `第 ${idx + 1} 段`,
+            });
+            const updatedSegments: SegmentTask[] = working.segments.map((s) =>
+              s.index === idx ? { ...s, status: 'failed', error: expiredErr } : s,
+            );
+            working = { ...working, segments: updatedSegments };
+            await persistAndSetSession(working);
+            updateEta(updatedSegments);
+            break;
+          }
+          autoReuploadCount += 1;
+          const reuploaded = await ensureServerAudio(working);
+          if (!reuploaded) {
+            activeSegmentStartedAtRef.current = null;
+            setIsProcessing(false);
+            setEtaSeconds(null);
+            setPostAnalysisNote(null);
+            return;
+          }
+          working = reuploaded;
+        }
 
-      try {
-        const res = await transcribeSegmentApi({
-          serverSessionId,
-          segmentIndex: seg.index,
-          fetchStartSeconds: seg.fetchStartSeconds,
-          fetchEndSeconds: seg.fetchEndSeconds,
-        });
-
-        const updatedSegments: SegmentTask[] = working.segments.map((s) =>
-          s.index === idx
-            ? {
-                ...s,
-                status: 'done',
-                durationMs: res.durationMs,
-                utterances: res.utterances,
-                error: undefined,
-              }
-            : s,
-        );
-
+        const serverSessionId = working.serverSessionId!;
         working = {
           ...working,
-          segments: updatedSegments,
-          transcript: mergeSegmentTranscripts(updatedSegments),
+          status: 'transcribing',
+          stageLabel: `第 ${idx + 1} / ${working.segments.length} 段轉錄中（背景執行並每 3 秒更新）`,
+          segments: working.segments.map((s) =>
+            s.index === idx ? { ...s, status: 'processing', error: undefined } : s,
+          ),
         };
+        activeSegmentStartedAtRef.current = Date.now();
         await persistAndSetSession(working);
-        updateEta(updatedSegments);
-      } catch (err) {
-        const plain =
-          err instanceof ApiClientError
-            ? err.plainError
-            : mapErrorToPlainChinese({
-                message: (err as Error)?.message,
-                stage: '轉錄',
-                segmentRange: `第 ${idx + 1} 段`,
-              });
 
-        const updatedSegments: SegmentTask[] = working.segments.map((s) =>
-          s.index === idx ? { ...s, status: 'failed', error: plain } : s,
-        );
-        working = { ...working, segments: updatedSegments };
-        await persistAndSetSession(working);
-        updateEta(updatedSegments);
+        try {
+          const res = await transcribeSegmentApi({
+            serverSessionId,
+            segmentIndex: seg.index,
+            fetchStartSeconds: seg.fetchStartSeconds,
+            fetchEndSeconds: seg.fetchEndSeconds,
+          });
+          activeSegmentStartedAtRef.current = null;
+
+          const updatedSegments: SegmentTask[] = working.segments.map((s) =>
+            s.index === idx
+              ? {
+                  ...s,
+                  status: 'done',
+                  durationMs: res.durationMs,
+                  utterances: res.utterances,
+                  error: undefined,
+                }
+              : s,
+          );
+
+          working = {
+            ...working,
+            segments: updatedSegments,
+            transcript: mergeSegmentTranscripts(updatedSegments),
+          };
+          await persistAndSetSession(working);
+          updateEta(updatedSegments);
+          break;
+        } catch (err) {
+          activeSegmentStartedAtRef.current = null;
+          if (
+            err instanceof ApiClientError &&
+            err.plainError.code === 'SESSION_EXPIRED' &&
+            autoReuploadCount < APP_CONFIG.MAX_AUTO_REUPLOADS
+          ) {
+            autoReuploadCount += 1;
+            const reuploaded = await ensureServerAudio({
+              ...working,
+              serverSessionId: undefined,
+            });
+            if (!reuploaded) {
+              setIsProcessing(false);
+              setEtaSeconds(null);
+              setPostAnalysisNote(null);
+              return;
+            }
+            working = reuploaded;
+            continue;
+          }
+
+          const plain =
+            err instanceof ApiClientError
+              ? err.plainError
+              : mapErrorToPlainChinese({
+                  message: (err as Error)?.message,
+                  stage: '轉錄',
+                  segmentRange: `第 ${idx + 1} 段`,
+                });
+
+          const updatedSegments: SegmentTask[] = working.segments.map((s) =>
+            s.index === idx ? { ...s, status: 'failed', error: plain } : s,
+          );
+          working = { ...working, segments: updatedSegments };
+          await persistAndSetSession(working);
+          updateEta(updatedSegments);
+          break;
+        }
       }
     }
 
+    activeSegmentStartedAtRef.current = null;
     const hasAnySuccess = working.segments.some((s) => s.status === 'done');
     const hasAnyFailed = working.segments.some((s) => s.status === 'failed');
 
@@ -360,6 +577,7 @@ export default function App() {
       await persistAndSetSession(working);
       setIsProcessing(false);
       setEtaSeconds(null);
+      setPostAnalysisNote(null);
       return;
     }
 
@@ -369,41 +587,70 @@ export default function App() {
       working = { ...working, serverSessionId: undefined };
     }
 
-    // 依序執行：重點整理 → 模擬考題 → 批判性思考
-    if (!working.summary) {
+    // 依序執行或重跑過期的分析：重點整理 → 模擬考題 → 批判性思考
+    const staleness = getAnalysisStaleness(working);
+
+    if (staleness.summaryNeedsRegenerate) {
+      const afterSummary: PostAnalysisStage[] = [
+        ...(staleness.quizNeedsAutoRegenerate ? (['quiz'] as const) : []),
+        ...(staleness.criticalNeedsRegenerate ? (['critical'] as const) : []),
+      ];
+      setEtaSeconds(estimatePostAnalysisRemainingSeconds(['summary'], actualPostDurationsMs));
+      setPostAnalysisNote(formatPostAnalysisEstimateZh(afterSummary, actualPostDurationsMs));
       working = { ...working, status: 'summarizing', stageLabel: '正在整理課堂重點與大綱…' };
       await persistAndSetSession(working);
+      const stageStart = Date.now();
       try {
         const { summary } = await generateSummaryApi(working.transcript, working.title);
-        working = { ...working, summary };
+        actualPostDurationsMs.summary = Date.now() - stageStart;
+        working = {
+          ...working,
+          summary,
+          analysisBasis: {
+            ...working.analysisBasis,
+            summaryCompletedSegments: staleness.completedSegments,
+          },
+        };
         await persistAndSetSession(working);
       } catch (err) {
         if (err instanceof ApiClientError) setSummaryError(err.plainError);
       }
     }
 
-    if (!working.quiz) {
+    if (staleness.quizNeedsAutoRegenerate) {
+      const afterQuiz: PostAnalysisStage[] = staleness.criticalNeedsRegenerate
+        ? ['critical']
+        : [];
+      setEtaSeconds(estimatePostAnalysisRemainingSeconds(['quiz'], actualPostDurationsMs));
+      setPostAnalysisNote(formatPostAnalysisEstimateZh(afterQuiz, actualPostDurationsMs));
       working = { ...working, status: 'quizzing', stageLabel: '正在生成模擬考題與記憶卡…' };
       await persistAndSetSession(working);
+      const targetCount = working.quiz?.count || 15;
+      const targetDifficulty = working.quiz?.difficulty || '進階';
+      const stageStart = Date.now();
       try {
-        const summaryText = working.summary?.oneSentenceSummary;
         const quizRes = await generateQuizApi({
           utterances: working.transcript,
-          summaryText,
+          summary: working.summary ?? null,
           title: working.title,
-          count: 15,
-          difficulty: '進階',
+          count: targetCount,
+          difficulty: targetDifficulty,
         });
+        actualPostDurationsMs.quiz = Date.now() - stageStart;
         working = {
           ...working,
           quiz: {
-            count: 15,
-            difficulty: '進階',
+            count: targetCount,
+            difficulty: targetDifficulty,
             questions: quizRes.questions,
             flashcards: quizRes.flashcards,
             attempts: {},
             wrongIds: [],
             generatedAt: Date.now(),
+          },
+          analysisBasis: {
+            ...working.analysisBasis,
+            quizCompletedSegments: staleness.completedSegments,
           },
         };
         await persistAndSetSession(working);
@@ -412,15 +659,27 @@ export default function App() {
       }
     }
 
-    if (!working.criticalThinking) {
+    if (staleness.criticalNeedsRegenerate) {
+      setEtaSeconds(estimatePostAnalysisRemainingSeconds(['critical'], actualPostDurationsMs));
+      setPostAnalysisNote(null);
       working = { ...working, status: 'critical', stageLabel: '正在產生批判性思考與提問…' };
       await persistAndSetSession(working);
+      const stageStart = Date.now();
       try {
         const { criticalThinking } = await generateCriticalThinkingApi(
           working.transcript,
           working.title,
+          working.summary ?? null,
         );
-        working = { ...working, criticalThinking };
+        actualPostDurationsMs.critical = Date.now() - stageStart;
+        working = {
+          ...working,
+          criticalThinking,
+          analysisBasis: {
+            ...working.analysisBasis,
+            criticalThinkingCompletedSegments: staleness.completedSegments,
+          },
+        };
         await persistAndSetSession(working);
       } catch (err) {
         if (err instanceof ApiClientError) setCriticalError(err.plainError);
@@ -435,6 +694,7 @@ export default function App() {
     await persistAndSetSession(working);
     setIsProcessing(false);
     setEtaSeconds(null);
+    setPostAnalysisNote(null);
   };
 
   // 上傳音檔主流程
@@ -540,18 +800,18 @@ export default function App() {
       .map((s) => s.index);
     if (!failedIndices.length) return;
 
-    if (!activeSession.serverSessionId) {
-      setUploadError(
-        mapErrorToPlainChinese({
-          status: 404,
-          message: '伺服器暫存音檔已清理，請重新上傳同一音檔以補齊失敗片段。',
-          stage: '重試失敗片段',
-        }),
-      );
-      return;
+    let sessionToRun = activeSession;
+    if (!sessionToRun.serverSessionId) {
+      setIsProcessing(true);
+      const ensured = await ensureServerAudio(sessionToRun);
+      if (!ensured) {
+        setIsProcessing(false);
+        return;
+      }
+      sessionToRun = ensured;
     }
 
-    await runSegmentsAndAnalysis(activeSession, failedIndices);
+    await runSegmentsAndAnalysis(sessionToRun, failedIndices);
   };
 
   // 按需單獨產生重點整理
@@ -564,7 +824,14 @@ export default function App() {
         activeSession.transcript,
         activeSession.title,
       );
-      await persistAndSetSession({ ...activeSession, summary });
+      await persistAndSetSession({
+        ...activeSession,
+        summary,
+        analysisBasis: {
+          ...activeSession.analysisBasis,
+          summaryCompletedSegments: countCompletedSegments(activeSession.segments),
+        },
+      });
     } catch (err) {
       const plain =
         err instanceof ApiClientError
@@ -591,7 +858,7 @@ export default function App() {
     try {
       const res = await generateQuizApi({
         utterances: activeSession.transcript,
-        summaryText: activeSession.summary?.oneSentenceSummary,
+        summary: activeSession.summary ?? null,
         title: activeSession.title,
         count,
         difficulty,
@@ -607,6 +874,10 @@ export default function App() {
           attempts: {},
           wrongIds: [],
           generatedAt: Date.now(),
+        },
+        analysisBasis: {
+          ...activeSession.analysisBasis,
+          quizCompletedSegments: countCompletedSegments(activeSession.segments),
         },
       });
     } catch (err) {
@@ -664,8 +935,16 @@ export default function App() {
       const { criticalThinking } = await generateCriticalThinkingApi(
         activeSession.transcript,
         activeSession.title,
+        activeSession.summary ?? null,
       );
-      await persistAndSetSession({ ...activeSession, criticalThinking });
+      await persistAndSetSession({
+        ...activeSession,
+        criticalThinking,
+        analysisBasis: {
+          ...activeSession.analysisBasis,
+          criticalThinkingCompletedSegments: countCompletedSegments(activeSession.segments),
+        },
+      });
     } catch (err) {
       const plain =
         err instanceof ApiClientError
@@ -771,34 +1050,6 @@ export default function App() {
                 目前筆記
               </button>
             )}
-
-            <div className="hidden sm:flex items-center gap-1 border-l border-slate-200 dark:border-slate-800 pl-4 whitespace-nowrap shrink-0" role="group" aria-label="字體大小">
-              <span className="text-xs text-slate-400 mr-1">字級</span>
-              {(['sm', 'md', 'lg'] as FontScale[]).map((s) => (
-                <button
-                  key={s}
-                  type="button"
-                  onClick={() => setFontScale(s)}
-                  className={`px-2 py-1 rounded text-xs cursor-pointer transition-colors ${
-                    fontScale === s
-                      ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
-                      : 'hover:bg-slate-100 dark:hover:bg-slate-800'
-                  }`}
-                >
-                  {s === 'sm' ? '小' : s === 'md' ? '中' : '大'}
-                </button>
-              ))}
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setDarkMode((d) => !d)}
-              aria-label={darkMode ? '切換為淺色模式' : '切換為深色模式'}
-              className="inline-flex items-center gap-1.5 p-1.5 sm:p-0 rounded-lg hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-              <span className="hidden md:inline">{darkMode ? '淺色' : '深色'}</span>
-            </button>
           </nav>
 
           {/* Zone 3: 1 Primary CTA */}
@@ -828,11 +1079,13 @@ export default function App() {
 
       {/* 主畫面：上傳與歷史紀錄 vs 分析筆記工作區 */}
       {view === 'home' || !activeSession ? (
-        <main className={`no-print flex-1 ${FONT_SCALE_CLASS[fontScale]}`}>
+        <main className="no-print flex-1 text-base">
           <UploadAndProgress
             activeSession={activeSession}
             history={history}
             etaSeconds={etaSeconds}
+            postAnalysisNote={postAnalysisNote}
+            serverHealth={serverHealth}
             isProcessing={isProcessing}
             uploadError={uploadError}
             onSelectFile={handleSelectFile}
@@ -840,6 +1093,7 @@ export default function App() {
             onOpenHistory={handleOpenHistory}
             onDeleteHistory={handleDeleteHistory}
             onRetryFailedSegments={handleRetryFailedSegments}
+            onReattachAudio={handleReattachAudio}
           />
           {activeSession && activeSession.transcript.length > 0 && (
             <div className="max-w-5xl mx-auto px-4 sm:px-6 pb-10">
@@ -870,7 +1124,7 @@ export default function App() {
             onReattachAudio={handleReattachAudio}
           />
 
-          <main className={`flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 space-y-6 ${FONT_SCALE_CLASS[fontScale]}`}>
+          <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 space-y-6 text-base">
             {/* 工作區上方：四個分頁導覽與返回 */}
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-4">
               <div className="grid grid-cols-2 sm:flex sm:items-center gap-2" role="tablist" aria-label="課程分析分頁">
@@ -936,22 +1190,6 @@ export default function App() {
               </div>
 
               <div className="flex items-center justify-between sm:justify-end gap-3 text-xs text-slate-500 dark:text-slate-400">
-                <div className="flex sm:hidden items-center gap-1" role="group" aria-label="行動版字體大小">
-                  {(['sm', 'md', 'lg'] as FontScale[]).map((s) => (
-                    <button
-                      key={s}
-                      type="button"
-                      onClick={() => setFontScale(s)}
-                      className={`px-2 py-1 rounded text-xs cursor-pointer ${
-                        fontScale === s
-                          ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
-                          : 'bg-slate-100 dark:bg-slate-800'
-                      }`}
-                    >
-                      {s === 'sm' ? '小' : s === 'md' ? '中' : '大'}
-                    </button>
-                  ))}
-                </div>
                 {isProcessing && (
                   <span className="font-medium text-sky-700 dark:text-sky-400">
                     背景處理中：{activeSession.stageLabel}
@@ -991,6 +1229,7 @@ export default function App() {
             {activeTab === 'quiz' && (
               <QuizTab
                 quiz={activeSession.quiz}
+                isQuizStale={getAnalysisStaleness(activeSession).quizShowStaleBanner}
                 isGenerating={isGenQuiz}
                 error={quizError}
                 onGenerateQuiz={handleGenerateQuiz}

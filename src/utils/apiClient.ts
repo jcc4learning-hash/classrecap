@@ -9,7 +9,11 @@ import type {
   TranscriptUtterance,
 } from '../types/lecture';
 import { APP_CONFIG } from '../config/models';
-import { calculateUploadChunks, mapErrorToPlainChinese } from './lectureLogic';
+import {
+  calculateUploadChunks,
+  mapErrorToPlainChinese,
+  type ServerHealthStatus,
+} from './lectureLogic';
 
 export interface UploadAudioResponse {
   serverSessionId: string;
@@ -206,18 +210,127 @@ async function postJson<T>(
   }
 }
 
+async function getJson<T>(
+  url: string,
+  stage: string,
+  timeoutMs = 30_000,
+): Promise<T> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const resp = await fetch(url, {
+      method: 'GET',
+      signal: controller.signal,
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      const plain =
+        (data && data.error) ||
+        mapErrorToPlainChinese({
+          status: resp.status,
+          message: resp.statusText,
+          stage,
+        });
+      throw new ApiClientError(plain);
+    }
+    return data as T;
+  } catch (err) {
+    if (err instanceof ApiClientError) throw err;
+    const isAbort = (err as Error)?.name === 'AbortError';
+    throw new ApiClientError(
+      mapErrorToPlainChinese({
+        message: isAbort ? 'timeout aborted' : (err as Error)?.message || 'network failure',
+        stage,
+      }),
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function fetchServerHealthApi(): Promise<ServerHealthStatus | null> {
+  try {
+    return await getJson<ServerHealthStatus>('/api/health', '檢查系統工具與金鑰狀態', 10_000);
+  } catch {
+    return null;
+  }
+}
+
+interface SegmentJobPollResponse {
+  jobId: string;
+  status: 'running' | 'done' | 'failed';
+  elapsedMs: number;
+  utterances?: TranscriptUtterance[];
+  didSubSplit?: boolean;
+  durationMs?: number;
+  error?: PlainErrorDetail;
+}
+
 export async function transcribeSegmentApi(params: {
   serverSessionId: string;
   segmentIndex: number;
   fetchStartSeconds: number;
   fetchEndSeconds: number;
 }): Promise<{ utterances: TranscriptUtterance[]; didSubSplit: boolean; durationMs: number }> {
-  return postJson(
+  const stage = `第 ${params.segmentIndex + 1} 段轉錄`;
+  const { jobId } = await postJson<{ jobId: string }>(
     '/api/audio/transcribe-segment',
     params,
-    `第 ${params.segmentIndex + 1} 段轉錄`,
-    240_000,
+    stage,
+    30_000,
   );
+
+  let transientFailures = 0;
+
+  while (true) {
+    await new Promise((resolve) => setTimeout(resolve, APP_CONFIG.JOB_POLL_INTERVAL_MS));
+
+    let jobResp: SegmentJobPollResponse;
+    try {
+      jobResp = await getJson<SegmentJobPollResponse>(
+        `/api/audio/job/${encodeURIComponent(jobId)}`,
+        stage,
+        30_000,
+      );
+      transientFailures = 0;
+    } catch (err) {
+      if (err instanceof ApiClientError && err.plainError.code === 'SESSION_EXPIRED') {
+        throw err;
+      }
+      if (
+        err instanceof ApiClientError &&
+        (err.plainError.code === 'NETWORK_INTERRUPTED' ||
+          err.plainError.code === 'REQUEST_TIMEOUT') &&
+        transientFailures < 3
+      ) {
+        transientFailures += 1;
+        continue;
+      }
+      throw err;
+    }
+
+    if (jobResp.status === 'running') {
+      continue;
+    }
+
+    if (jobResp.status === 'done') {
+      return {
+        utterances: jobResp.utterances || [],
+        didSubSplit: Boolean(jobResp.didSubSplit),
+        durationMs: Number(jobResp.durationMs ?? jobResp.elapsedMs ?? 1),
+      };
+    }
+
+    throw new ApiClientError(
+      jobResp.error ||
+        mapErrorToPlainChinese({
+          status: 500,
+          message: 'Segment transcription failed',
+          stage,
+        }),
+    );
+  }
 }
 
 export async function deleteServerAudioSession(serverSessionId: string): Promise<void> {
@@ -235,13 +348,18 @@ export async function generateSummaryApi(
 
 export async function generateQuizApi(params: {
   utterances: TranscriptUtterance[];
-  summaryText?: string;
+  summary?: SummaryData | null;
   title: string;
   count: number;
   difficulty: QuizDifficulty;
   wrongTopics?: string[];
 }): Promise<{ questions: QuizQuestion[]; flashcards: FlashcardItem[] }> {
-  return postJson('/api/analyze/quiz', params, '產生模擬考題', 180_000);
+  return postJson(
+    '/api/analyze/quiz',
+    { ...params, summary: params.summary ?? null },
+    '產生模擬考題',
+    180_000,
+  );
 }
 
 export async function gradeShortAnswerApi(params: {
@@ -256,10 +374,11 @@ export async function gradeShortAnswerApi(params: {
 export async function generateCriticalThinkingApi(
   utterances: TranscriptUtterance[],
   title: string,
+  summary?: SummaryData | null,
 ): Promise<{ criticalThinking: CriticalThinkingData }> {
   return postJson(
     '/api/analyze/critical',
-    { utterances, title },
+    { utterances, title, summary: summary ?? null },
     '產生批判性思考',
     180_000,
   );

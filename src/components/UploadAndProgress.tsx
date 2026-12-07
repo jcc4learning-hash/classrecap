@@ -13,13 +13,20 @@ import {
 } from 'lucide-react';
 import { APP_CONFIG } from '../config/models';
 import type { LectureSession, PlainErrorDetail } from '../types/lecture';
-import { formatRemainingTimeZh, secondsToHms } from '../utils/lectureLogic';
+import {
+  buildHealthWarningMessage,
+  formatRemainingTimeZh,
+  secondsToHms,
+  type ServerHealthStatus,
+} from '../utils/lectureLogic';
 import { ErrorCard } from './ErrorCard';
 
 interface UploadAndProgressProps {
   activeSession: LectureSession | null;
   history: LectureSession[];
   etaSeconds: number | null;
+  postAnalysisNote?: string | null;
+  serverHealth?: ServerHealthStatus | null;
   isProcessing: boolean;
   uploadError: PlainErrorDetail | null;
   onSelectFile: (file: File) => void;
@@ -27,12 +34,15 @@ interface UploadAndProgressProps {
   onOpenHistory: (id: string) => void;
   onDeleteHistory: (id: string) => void;
   onRetryFailedSegments: () => void;
+  onReattachAudio?: (file: File) => void;
 }
 
 export function UploadAndProgress({
   activeSession,
   history,
   etaSeconds,
+  postAnalysisNote = null,
+  serverHealth = null,
   isProcessing,
   uploadError,
   onSelectFile,
@@ -40,6 +50,7 @@ export function UploadAndProgress({
   onOpenHistory,
   onDeleteHistory,
   onRetryFailedSegments,
+  onReattachAudio,
 }: UploadAndProgressProps) {
   const [isDragging, setIsDragging] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -62,6 +73,8 @@ export function UploadAndProgress({
       ? Math.round((completedSegments / totalSegments) * 100)
       : activeSession?.uploadPercent ?? 0;
 
+  const healthWarning = buildHealthWarningMessage(serverHealth);
+
   return (
     <div className="max-w-5xl mx-auto px-4 sm:px-6 py-8 space-y-10">
       {/* 上傳與核心流程說明區 */}
@@ -74,6 +87,19 @@ export function UploadAndProgress({
             支援 1 至 3 小時以上的長錄音。上傳後系統依序完成「分段逐字稿 → 重點整理 → 模擬考題 → 批判性思考」，每段完成即自動存入瀏覽器，重整頁面也不會遺失。
           </p>
         </div>
+
+        {healthWarning && (
+          <div
+            role="alert"
+            className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 p-4 flex items-start gap-3 text-sm text-amber-950 dark:text-amber-200"
+          >
+            <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <p className="font-semibold">環境檢查提醒：暫時無法完整處理音檔</p>
+              <p className="text-xs sm:text-sm leading-relaxed">{healthWarning.message}</p>
+            </div>
+          </div>
+        )}
 
         {/* 拖曳上傳區 */}
         <div
@@ -139,7 +165,32 @@ export function UploadAndProgress({
           </p>
         </div>
 
-        {uploadError && <ErrorCard error={uploadError} />}
+        {uploadError && (
+          <div className="space-y-3">
+            <ErrorCard error={uploadError} />
+            {onReattachAudio &&
+              !isProcessing &&
+              (uploadError.code === 'AUDIO_BLOB_MISSING' ||
+                uploadError.code === 'AUDIO_DURATION_MISMATCH') && (
+                <div>
+                  <label className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs sm:text-sm font-medium bg-sky-700 hover:bg-sky-800 text-white dark:bg-sky-500 dark:hover:bg-sky-400 dark:text-slate-950 transition-colors cursor-pointer">
+                    <FileAudio className="w-4 h-4" />
+                    重新選擇原音檔以接續處理
+                    <input
+                      type="file"
+                      accept=".mp3,.m4a,.wav,.aac,.ogg,.flac,audio/*"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        if (file) onReattachAudio(file);
+                        e.target.value = '';
+                      }}
+                      className="sr-only"
+                    />
+                  </label>
+                </div>
+              )}
+          </div>
+        )}
       </section>
 
       {/* 即時處理進度與分段狀態（正在處理或有部分失敗時顯示） */}
@@ -167,8 +218,17 @@ export function UploadAndProgress({
             <div className="text-right space-y-1">
               <div className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-800 dark:text-slate-200 tabular-nums">
                 <Clock className="w-4 h-4 text-sky-700 dark:text-sky-400" />
-                <span>預估剩餘時間：{formatRemainingTimeZh(etaSeconds)}</span>
+                <span>
+                  {activeSession.status === 'transcribing' || activeSession.status === 'uploading'
+                    ? `轉錄剩餘時間：${formatRemainingTimeZh(etaSeconds, isProcessing)}`
+                    : `預估剩餘時間：${formatRemainingTimeZh(etaSeconds, isProcessing)}`}
+                </span>
               </div>
+              {postAnalysisNote && isProcessing && (
+                <p className="text-xs text-slate-600 dark:text-slate-400 tabular-nums">
+                  {postAnalysisNote}
+                </p>
+              )}
               {isProcessing && (
                 <p className="text-xs text-amber-700 dark:text-amber-400 font-medium">
                   處理進行中，請勿關閉或重新整理此分頁
@@ -241,7 +301,37 @@ export function UploadAndProgress({
             </div>
           )}
 
-          {activeSession.error && <ErrorCard error={activeSession.error} />}
+          {activeSession.error &&
+            !(
+              uploadError &&
+              uploadError.code === activeSession.error.code &&
+              uploadError.timestamp === activeSession.error.timestamp
+            ) && (
+              <div className="space-y-3">
+                <ErrorCard error={activeSession.error} />
+                {onReattachAudio &&
+                  !isProcessing &&
+                  (activeSession.error.code === 'AUDIO_BLOB_MISSING' ||
+                    activeSession.error.code === 'AUDIO_DURATION_MISMATCH') && (
+                    <div>
+                      <label className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs sm:text-sm font-medium bg-sky-700 hover:bg-sky-800 text-white dark:bg-sky-500 dark:hover:bg-sky-400 dark:text-slate-950 transition-colors cursor-pointer">
+                        <FileAudio className="w-4 h-4" />
+                        重新選擇原音檔以接續處理
+                        <input
+                          type="file"
+                          accept=".mp3,.m4a,.wav,.aac,.ogg,.flac,audio/*"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0];
+                            if (file) onReattachAudio(file);
+                            e.target.value = '';
+                          }}
+                          className="sr-only"
+                        />
+                      </label>
+                    </div>
+                  )}
+              </div>
+            )}
 
           {failedSegments.map((seg) =>
             seg.error ? (

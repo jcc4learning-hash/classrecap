@@ -60,6 +60,11 @@ export function createDemoLectureSession(): LectureSession {
     stageLabel: '全部分析完成',
     uploadPercent: 100,
     isDemo: true,
+    analysisBasis: {
+      summaryCompletedSegments: 1,
+      quizCompletedSegments: 1,
+      criticalThinkingCompletedSegments: 1,
+    },
     segments: [
       {
         index: 0,

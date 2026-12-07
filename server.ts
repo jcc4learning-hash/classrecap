@@ -15,8 +15,11 @@ import { createServer as createViteServer } from 'vite';
  * ============================================================================
  */
 import { APP_CONFIG } from './src/config/models.ts';
+import type { PlainErrorDetail, TranscriptUtterance } from './src/types/lecture.ts';
 import {
+  buildSegmentJobDedupKey,
   buildSegmentPlan,
+  isExpiredByAge,
   mapErrorToPlainChinese,
   secondsToHms,
 } from './src/utils/lectureLogic.ts';
@@ -25,7 +28,9 @@ import {
   generateCriticalThinking,
   generateLectureQuiz,
   generateLectureSummary,
+  getMediaToolsStatus,
   gradeShortAnswer,
+  initMediaTools,
   probeAudioDuration,
   transcribeSegmentWithFallbacks,
 } from './server/geminiPipeline.ts';
@@ -61,29 +66,41 @@ const upload = multer({
   },
 });
 
-function sendPlainError(
-  res: express.Response,
+function toPlainErrorWithStatus(
   err: unknown,
   context: { stage: string; segmentRange?: string; fileNameHint?: string },
-) {
+): { status: number; plainError: PlainErrorDetail } {
   const anyErr = err as { status?: number; code?: string; message?: string };
   const msg = String(anyErr?.message || 'Unknown error');
   let status = anyErr?.status || 500;
-  if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) status = 429;
+  let explicitCode = anyErr?.code;
+  if (explicitCode === 'FFMPEG_MISSING' || msg.includes('FFMPEG_MISSING') || msg.includes('ENOENT')) {
+    status = 500;
+    explicitCode = 'FFMPEG_MISSING';
+  } else if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) status = 429;
   else if (msg.includes('401') || msg.includes('API_KEY_INVALID') || msg.includes('Missing GEMINI_API_KEY')) status = 401;
   else if (msg.includes('403') || msg.includes('PERMISSION_DENIED')) status = 403;
-  else if (msg.includes('timeout')) status = 504;
+  else if (msg.toLowerCase().includes('timeout') || msg.toLowerCase().includes('aborted')) status = 504;
   else if (msg.includes('unsupported') || msg.includes('ffprobe')) status = 400;
 
   const plainError = mapErrorToPlainChinese({
     status,
-    code: anyErr?.code,
+    code: explicitCode,
     message: msg,
     stage: context.stage,
     segmentRange: context.segmentRange,
     fileNameHint: context.fileNameHint,
   });
 
+  return { status, plainError };
+}
+
+function sendPlainError(
+  res: express.Response,
+  err: unknown,
+  context: { stage: string; segmentRange?: string; fileNameHint?: string },
+) {
+  const { status, plainError } = toPlainErrorWithStatus(err, context);
   res.status(status).json({ error: plainError });
 }
 
@@ -95,13 +112,90 @@ interface PendingChunkUpload {
   fileSize: number;
   totalChunks: number;
   receivedChunks: Set<number>;
+  createdAt: number;
 }
 
 const pendingUploads = new Map<string, PendingChunkUpload>();
 
+interface TranscriptionJob {
+  jobId: string;
+  dedupKey: string;
+  serverSessionId: string;
+  segmentIndex: number;
+  status: 'running' | 'done' | 'failed';
+  startedAt: number;
+  finishedAt?: number;
+  result?: {
+    utterances: TranscriptUtterance[];
+    didSubSplit: boolean;
+    durationMs: number;
+  };
+  error?: PlainErrorDetail;
+}
+
+const transcriptionJobs = new Map<string, TranscriptionJob>();
+
+async function cleanupLeftoverUploadFiles(): Promise<void> {
+  try {
+    const entries = await fsp.readdir(UPLOAD_ROOT);
+    await Promise.all(
+      entries.map((name) =>
+        fsp.rm(path.join(UPLOAD_ROOT, name), { recursive: true, force: true }).catch(() => {}),
+      ),
+    );
+  } catch {
+    // UPLOAD_ROOT may not exist yet or be empty
+  }
+}
+
+async function cleanupExpiredServerState(): Promise<void> {
+  const now = Date.now();
+
+  for (const [id, session] of audioSessions.entries()) {
+    if (isExpiredByAge(session.createdAt, now, APP_CONFIG.SESSION_TTL_MS)) {
+      audioSessions.delete(id);
+      await fsp.unlink(session.filePath).catch(() => {});
+    }
+  }
+
+  for (const [uploadId, pending] of pendingUploads.entries()) {
+    if (isExpiredByAge(pending.createdAt, now, APP_CONFIG.SESSION_TTL_MS)) {
+      pendingUploads.delete(uploadId);
+      await fsp.unlink(pending.filePath).catch(() => {});
+    }
+  }
+
+  for (const [jobId, job] of transcriptionJobs.entries()) {
+    if (
+      job.status !== 'running' &&
+      job.finishedAt &&
+      isExpiredByAge(job.finishedAt, now, APP_CONFIG.COMPLETED_JOB_TTL_MS)
+    ) {
+      transcriptionJobs.delete(jobId);
+    }
+  }
+}
+
 async function startServer() {
+  await cleanupLeftoverUploadFiles();
+  await initMediaTools();
+  const cleanupTimer = setInterval(() => {
+    void cleanupExpiredServerState();
+  }, APP_CONFIG.CLEANUP_INTERVAL_MS);
+  cleanupTimer.unref();
+
   const app = express();
   app.use(express.json({ limit: '25mb' }));
+
+  // 0. 系統環境健康檢查（不回傳金鑰內容）
+  app.get('/api/health', (_req, res) => {
+    const tools = getMediaToolsStatus();
+    res.json({
+      ffmpeg: tools.ffmpeg,
+      ffprobe: tools.ffprobe,
+      hasApiKey: Boolean(process.env.GEMINI_API_KEY?.trim()),
+    });
+  });
 
   // 1A. 初始化分塊上傳（解決雲端閘道器 32MB 單次請求限制）
   app.post('/api/audio/upload/init', async (req, res) => {
@@ -147,6 +241,7 @@ async function startServer() {
       fileSize: sizeNum,
       totalChunks: Math.max(1, chunksNum),
       receivedChunks: new Set<number>(),
+      createdAt: Date.now(),
     });
 
     res.json({ uploadId });
@@ -317,10 +412,11 @@ async function startServer() {
     }
   });
 
-  // 2. 逐段轉錄（伺服器以 ffmpeg 切段 -> Gemini Files API 上傳與輪詢 ACTIVE -> 結構化 JSON）
+  // 2. 逐段轉錄（背景工作 + 去重 + 15 分鐘總逾時，立即回傳 202 { jobId }）
   app.post('/api/audio/transcribe-segment', async (req, res) => {
     const { serverSessionId, segmentIndex, fetchStartSeconds, fetchEndSeconds } = req.body || {};
-    const session = audioSessions.get(String(serverSessionId || ''));
+    const sid = String(serverSessionId || '');
+    const session = audioSessions.get(sid);
     if (!session) {
       return res.status(404).json({
         error: mapErrorToPlainChinese({
@@ -336,28 +432,139 @@ async function startServer() {
     const endNum = Number(fetchEndSeconds);
     const segIdx = Number(segmentIndex);
     const segmentRange = `第 ${segIdx + 1} 段（${secondsToHms(startNum)}–${secondsToHms(endNum)}）`;
+    const dedupKey = buildSegmentJobDedupKey(session.id, startNum, endNum);
 
-    const startedAt = Date.now();
-    try {
-      const result = await transcribeSegmentWithFallbacks({
-        sourceFilePath: session.filePath,
-        tempDir: UPLOAD_ROOT,
-        fetchStartSeconds: startNum,
-        fetchEndSeconds: endNum,
-        segmentIndex: segIdx,
-      });
-      res.json({
-        utterances: result.utterances,
-        didSubSplit: result.didSubSplit,
-        durationMs: Date.now() - startedAt,
-      });
-    } catch (err) {
-      sendPlainError(res, err, {
-        stage: '轉錄',
-        segmentRange,
-        fileNameHint: session.originalName,
+    // 去重：同一個 serverSessionId + 片段範圍若已有進行中的工作，直接回傳同一個 jobId
+    for (const existing of transcriptionJobs.values()) {
+      if (existing.status === 'running' && existing.dedupKey === dedupKey) {
+        return res.status(202).json({ jobId: existing.jobId });
+      }
+    }
+
+    const jobId = crypto.randomUUID();
+    const job: TranscriptionJob = {
+      jobId,
+      dedupKey,
+      serverSessionId: session.id,
+      segmentIndex: segIdx,
+      status: 'running',
+      startedAt: Date.now(),
+    };
+    transcriptionJobs.set(jobId, job);
+
+    const jobController = new AbortController();
+    let timedOut = false;
+    const jobTimer = setTimeout(() => {
+      timedOut = true;
+      jobController.abort(new Error('Segment transcription exceeded 15 minute timeout'));
+    }, APP_CONFIG.SEGMENT_JOB_TIMEOUT_MS);
+
+    void (async () => {
+      try {
+        const result = await Promise.race([
+          transcribeSegmentWithFallbacks({
+            sourceFilePath: session.filePath,
+            tempDir: UPLOAD_ROOT,
+            fetchStartSeconds: startNum,
+            fetchEndSeconds: endNum,
+            segmentIndex: segIdx,
+            signal: jobController.signal,
+          }),
+          new Promise<never>((_, reject) => {
+            jobController.signal.addEventListener(
+              'abort',
+              () => reject(new Error('Segment transcription exceeded 15 minute timeout')),
+              { once: true },
+            );
+          }),
+        ]);
+
+        if (timedOut || jobController.signal.aborted) {
+          throw new Error('Segment transcription exceeded 15 minute timeout');
+        }
+
+        const durationMs = Math.max(1, Date.now() - job.startedAt);
+        job.status = 'done';
+        job.finishedAt = Date.now();
+        job.result = {
+          utterances: result.utterances,
+          didSubSplit: result.didSubSplit,
+          durationMs,
+        };
+      } catch (err) {
+        job.status = 'failed';
+        job.finishedAt = Date.now();
+        if (timedOut || jobController.signal.aborted) {
+          job.error = mapErrorToPlainChinese({
+            status: 504,
+            code: 'REQUEST_TIMEOUT',
+            message: 'Segment transcription timeout after 15 minutes',
+            stage: '轉錄',
+            segmentRange,
+            fileNameHint: session.originalName,
+          });
+        } else {
+          const { plainError } = toPlainErrorWithStatus(err, {
+            stage: '轉錄',
+            segmentRange,
+            fileNameHint: session.originalName,
+          });
+          job.error = plainError;
+        }
+      } finally {
+        clearTimeout(jobTimer);
+      }
+    })();
+
+    return res.status(202).json({ jobId });
+  });
+
+  // 2B. 查詢分段轉錄背景工作狀態
+  app.get('/api/audio/job/:jobId', (req, res) => {
+    const job = transcriptionJobs.get(req.params.jobId);
+    if (!job) {
+      return res.status(404).json({
+        error: mapErrorToPlainChinese({
+          status: 404,
+          code: 'SESSION_EXPIRED',
+          message: '伺服器工作紀錄不存在或已因重啟而遺失，請重新上傳音檔後接續處理。',
+          stage: '查詢轉錄進度',
+        }),
       });
     }
+
+    const elapsedMs = (job.finishedAt ?? Date.now()) - job.startedAt;
+    if (job.status === 'running') {
+      return res.json({
+        jobId: job.jobId,
+        status: 'running',
+        elapsedMs,
+      });
+    }
+
+    if (job.status === 'done' && job.result) {
+      return res.json({
+        jobId: job.jobId,
+        status: 'done',
+        elapsedMs,
+        utterances: job.result.utterances,
+        didSubSplit: job.result.didSubSplit,
+        durationMs: job.result.durationMs,
+      });
+    }
+
+    return res.json({
+      jobId: job.jobId,
+      status: 'failed',
+      elapsedMs,
+      error:
+        job.error ||
+        mapErrorToPlainChinese({
+          status: 500,
+          message: 'Segment transcription failed',
+          stage: `第 ${job.segmentIndex + 1} 段轉錄`,
+        }),
+    });
   });
 
   // 3. 清理暫存音檔
@@ -394,7 +601,7 @@ async function startServer() {
   // 5. 產生模擬考題與記憶卡
   app.post('/api/analyze/quiz', async (req, res) => {
     try {
-      const { utterances, summaryText, title, count, difficulty, wrongTopics } = req.body || {};
+      const { utterances, summary, title, count, difficulty, wrongTopics } = req.body || {};
       if (!Array.isArray(utterances) || utterances.length === 0) {
         return res.status(400).json({
           error: mapErrorToPlainChinese({
@@ -406,7 +613,7 @@ async function startServer() {
       }
       const result = await generateLectureQuiz({
         utterances,
-        summaryText,
+        summary: summary ?? null,
         title: String(title || '課堂錄音'),
         count: Number(count) || 15,
         difficulty: difficulty || '進階',
@@ -437,7 +644,7 @@ async function startServer() {
   // 7. 產生批判性思考與蘇格拉底提問
   app.post('/api/analyze/critical', async (req, res) => {
     try {
-      const { utterances, title } = req.body || {};
+      const { utterances, title, summary } = req.body || {};
       if (!Array.isArray(utterances) || utterances.length === 0) {
         return res.status(400).json({
           error: mapErrorToPlainChinese({
@@ -450,6 +657,7 @@ async function startServer() {
       const criticalThinking = await generateCriticalThinking(
         utterances,
         String(title || '課堂錄音'),
+        summary ?? null,
       );
       res.json({ criticalThinking });
     } catch (err) {

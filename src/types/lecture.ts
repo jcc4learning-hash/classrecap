@@ -177,6 +177,12 @@ export type SessionStatus =
   | 'partial_failed'
   | 'failed';
 
+export interface AnalysisBasis {
+  summaryCompletedSegments?: number;
+  quizCompletedSegments?: number;
+  criticalThinkingCompletedSegments?: number;
+}
+
 export interface LectureSession {
   id: string;
   title: string;
@@ -196,6 +202,7 @@ export interface LectureSession {
   summary?: SummaryData;
   quiz?: QuizState;
   criticalThinking?: CriticalThinkingData;
+  analysisBasis?: AnalysisBasis;
   error?: PlainErrorDetail;
   isDemo?: boolean;
 }

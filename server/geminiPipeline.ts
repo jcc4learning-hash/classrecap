@@ -10,6 +10,8 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import ffmpegStatic from 'ffmpeg-static';
+import ffprobeStatic from 'ffprobe-static';
 import { APP_CONFIG } from '../src/config/models.ts';
 import type {
   CriticalThinkingData,
@@ -20,6 +22,7 @@ import type {
   TranscriptUtterance,
 } from '../src/types/lecture.ts';
 import {
+  buildAnalysisContext,
   normalizeSegmentUtterances,
   secondsToHms,
   splitSegmentIntoSubRanges,
@@ -44,8 +47,21 @@ function getAiClient(): GoogleGenAI {
   });
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new Error('Request timeout aborted'));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('Request timeout aborted'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 function extractHttpStatus(err: unknown): number | undefined {
@@ -91,14 +107,24 @@ function isRetryableError(err: unknown): boolean {
 
 export async function withTimeoutAndRetry<T>(
   fn: (signal: AbortSignal) => Promise<T>,
-  options: { timeoutMs?: number; maxRetries?: number } = {},
+  options: { timeoutMs?: number; maxRetries?: number; signal?: AbortSignal } = {},
 ): Promise<T> {
   const timeoutMs = options.timeoutMs ?? APP_CONFIG.API_TIMEOUT_MS;
   const maxRetries = options.maxRetries ?? APP_CONFIG.MAX_RETRIES;
+  const externalSignal = options.signal;
 
   let lastError: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (externalSignal?.aborted) {
+      throw new Error('Request timeout aborted');
+    }
+
     const controller = new AbortController();
+    const onExternalAbort = () => {
+      controller.abort(externalSignal?.reason || new Error('Request timeout aborted'));
+    };
+    externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+
     const timer = setTimeout(() => {
       controller.abort(new Error(`Request timeout after ${timeoutMs}ms`));
     }, timeoutMs);
@@ -109,16 +135,28 @@ export async function withTimeoutAndRetry<T>(
         new Promise<never>((_, reject) => {
           controller.signal.addEventListener(
             'abort',
-            () => reject(new Error(`Request timeout after ${timeoutMs}ms`)),
+            () =>
+              reject(
+                new Error(
+                  externalSignal?.aborted
+                    ? 'Request timeout aborted'
+                    : `Request timeout after ${timeoutMs}ms`,
+                ),
+              ),
             { once: true },
           );
         }),
       ]);
       clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
       return result;
     } catch (err) {
       clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
       lastError = err;
+      if (externalSignal?.aborted) {
+        throw new Error('Request timeout aborted');
+      }
       if (attempt >= maxRetries || !isRetryableError(err)) {
         throw err;
       }
@@ -126,25 +164,124 @@ export async function withTimeoutAndRetry<T>(
       const baseDelay = status === 429 ? 15_000 : 2_000;
       const expDelay = Math.min(60_000, baseDelay * Math.pow(2, attempt));
       const jitter = Math.floor(Math.random() * 2_000);
-      await sleep(expDelay + jitter);
+      await sleep(expDelay + jitter, externalSignal);
     }
   }
   throw lastError;
 }
 
-function runProcess(bin: string, args: string[]): Promise<{ stdout: string; stderr: string }> {
+let resolvedFfmpegBin = 'ffmpeg';
+let resolvedFfprobeBin = 'ffprobe';
+const mediaToolsStatus = {
+  ffmpeg: false,
+  ffprobe: false,
+};
+
+async function probeBinaryVersion(bin: string): Promise<string | null> {
+  try {
+    const { stdout } = await runProcess(bin, ['-version']);
+    const firstLine = stdout.split(/\r?\n/)[0]?.trim() || 'ok';
+    return firstLine;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 啟動時檢查系統 ffmpeg / ffprobe；若不存在則自動改用 ffmpeg-static / ffprobe-static 備援，並將版本紀錄於 log
+ */
+export async function initMediaTools(): Promise<{ ffmpeg: boolean; ffprobe: boolean }> {
+  const sysFfmpeg = await probeBinaryVersion('ffmpeg');
+  if (sysFfmpeg) {
+    resolvedFfmpegBin = 'ffmpeg';
+    mediaToolsStatus.ffmpeg = true;
+    console.log(`[media-tools] system ffmpeg ready: ${sysFfmpeg}`);
+  } else if (ffmpegStatic) {
+    const staticFfmpeg = await probeBinaryVersion(ffmpegStatic);
+    if (staticFfmpeg) {
+      resolvedFfmpegBin = ffmpegStatic;
+      mediaToolsStatus.ffmpeg = true;
+      console.log(`[media-tools] system ffmpeg missing, using ffmpeg-static: ${staticFfmpeg}`);
+    } else {
+      mediaToolsStatus.ffmpeg = false;
+      console.warn('[media-tools] ffmpeg unavailable (system & ffmpeg-static failed)');
+    }
+  } else {
+    mediaToolsStatus.ffmpeg = false;
+    console.warn('[media-tools] ffmpeg unavailable');
+  }
+
+  const sysFfprobe = await probeBinaryVersion('ffprobe');
+  if (sysFfprobe) {
+    resolvedFfprobeBin = 'ffprobe';
+    mediaToolsStatus.ffprobe = true;
+    console.log(`[media-tools] system ffprobe ready: ${sysFfprobe}`);
+  } else if (ffprobeStatic?.path) {
+    const staticFfprobe = await probeBinaryVersion(ffprobeStatic.path);
+    if (staticFfprobe) {
+      resolvedFfprobeBin = ffprobeStatic.path;
+      mediaToolsStatus.ffprobe = true;
+      console.log(`[media-tools] system ffprobe missing, using ffprobe-static: ${staticFfprobe}`);
+    } else {
+      mediaToolsStatus.ffprobe = false;
+      console.warn('[media-tools] ffprobe unavailable (system & ffprobe-static failed)');
+    }
+  } else {
+    mediaToolsStatus.ffprobe = false;
+    console.warn('[media-tools] ffprobe unavailable');
+  }
+
+  return { ...mediaToolsStatus };
+}
+
+export function getMediaToolsStatus(): { ffmpeg: boolean; ffprobe: boolean } {
+  return { ...mediaToolsStatus };
+}
+
+function runProcess(
+  bin: string,
+  args: string[],
+  signal?: AbortSignal,
+): Promise<{ stdout: string; stderr: string }> {
+  if (signal?.aborted) {
+    return Promise.reject(new Error('Request timeout aborted'));
+  }
   return new Promise((resolve, reject) => {
     const proc = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
+    let aborted = false;
+
+    const onAbort = () => {
+      aborted = true;
+      proc.kill('SIGTERM');
+      reject(new Error('Request timeout aborted'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
     proc.stdout.on('data', (d) => {
       stdout += d.toString();
     });
     proc.stderr.on('data', (d) => {
       stderr += d.toString();
     });
-    proc.on('error', (err) => reject(err));
+    proc.on('error', (err) => {
+      signal?.removeEventListener('abort', onAbort);
+      if (aborted) return;
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        const missingErr = new Error(
+          `FFMPEG_MISSING: 找不到音訊處理工具 ${bin} (ENOENT)`,
+        ) as Error & { code?: string; status?: number };
+        missingErr.code = 'FFMPEG_MISSING';
+        missingErr.status = 500;
+        reject(missingErr);
+        return;
+      }
+      reject(err);
+    });
     proc.on('close', (code) => {
+      signal?.removeEventListener('abort', onAbort);
+      if (aborted) return;
       if (code === 0) {
         resolve({ stdout, stderr });
       } else {
@@ -155,7 +292,7 @@ function runProcess(bin: string, args: string[]): Promise<{ stdout: string; stde
 }
 
 export async function probeAudioDuration(filePath: string): Promise<number> {
-  const { stdout } = await runProcess('ffprobe', [
+  const { stdout } = await runProcess(resolvedFfprobeBin, [
     '-v',
     'error',
     '-show_entries',
@@ -176,28 +313,33 @@ export async function sliceAudioSegment(
   outputDir: string,
   startSeconds: number,
   endSeconds: number,
+  signal?: AbortSignal,
 ): Promise<string> {
   const duration = Math.max(1, endSeconds - startSeconds);
   const outFile = path.join(outputDir, `chunk-${crypto.randomUUID()}.mp3`);
-  await runProcess('ffmpeg', [
-    '-y',
-    '-ss',
-    String(startSeconds),
-    '-t',
-    String(duration),
-    '-i',
-    sourceFilePath,
-    '-vn',
-    '-ac',
-    '1',
-    '-ar',
-    '16000',
-    '-b:a',
-    '48k',
-    '-f',
-    'mp3',
-    outFile,
-  ]);
+  await runProcess(
+    resolvedFfmpegBin,
+    [
+      '-y',
+      '-ss',
+      String(startSeconds),
+      '-t',
+      String(duration),
+      '-i',
+      sourceFilePath,
+      '-vn',
+      '-ac',
+      '1',
+      '-ar',
+      '16000',
+      '-b:a',
+      '48k',
+      '-f',
+      'mp3',
+      outFile,
+    ],
+    signal,
+  );
   return outFile;
 }
 
@@ -245,28 +387,37 @@ async function transcribeSingleAudioRange(params: {
   fetchEndSeconds: number;
   segmentIndex: number;
   relaxedSafety?: boolean;
+  signal?: AbortSignal;
 }): Promise<TranscriptUtterance[]> {
+  if (params.signal?.aborted) {
+    throw new Error('Request timeout aborted');
+  }
   const ai = getAiClient();
   const chunkPath = await sliceAudioSegment(
     params.sourceFilePath,
     params.tempDir,
     params.fetchStartSeconds,
     params.fetchEndSeconds,
+    params.signal,
   );
 
   let uploadedName: string | undefined;
 
   try {
     // 1. 使用 Gemini Files API 上傳片段音檔
-    const uploaded = await withTimeoutAndRetry(async () => {
-      return ai.files.upload({
-        file: chunkPath,
-        config: {
-          mimeType: 'audio/mp3',
-          displayName: `lecture-seg-${params.segmentIndex}-${params.fetchStartSeconds}-${params.fetchEndSeconds}`,
-        },
-      });
-    });
+    const uploaded = await withTimeoutAndRetry(
+      async (sig) => {
+        return ai.files.upload({
+          file: chunkPath,
+          config: {
+            mimeType: 'audio/mp3',
+            displayName: `lecture-seg-${params.segmentIndex}-${params.fetchStartSeconds}-${params.fetchEndSeconds}`,
+            abortSignal: sig,
+          },
+        });
+      },
+      { signal: params.signal },
+    );
 
     uploadedName = uploaded.name;
     if (!uploadedName || !uploaded.uri) {
@@ -277,6 +428,9 @@ async function transcribeSingleAudioRange(params: {
     let currentFile = uploaded;
     const pollStart = Date.now();
     while (String(currentFile.state) !== 'ACTIVE') {
+      if (params.signal?.aborted) {
+        throw new Error('Request timeout aborted');
+      }
       if (String(currentFile.state) === 'FAILED') {
         const reason =
           (currentFile.error as { message?: string } | undefined)?.message ||
@@ -286,8 +440,11 @@ async function transcribeSingleAudioRange(params: {
       if (Date.now() - pollStart > 120_000) {
         throw new Error('Request timeout while polling Gemini File state');
       }
-      await sleep(1500);
-      currentFile = await withTimeoutAndRetry(() => ai.files.get({ name: uploadedName! }));
+      await sleep(1500, params.signal);
+      currentFile = await withTimeoutAndRetry(
+        (sig) => ai.files.get({ name: uploadedName!, config: { abortSignal: sig } }),
+        { signal: params.signal },
+      );
     }
 
     const spanSeconds = Math.max(1, params.fetchEndSeconds - params.fetchStartSeconds);
@@ -306,77 +463,84 @@ async function transcribeSingleAudioRange(params: {
       .filter(Boolean)
       .join('\n');
 
-    const response = await withTimeoutAndRetry(async () => {
-      return ai.models.generateContent({
-        model: APP_CONFIG.TRANSCRIPTION_MODEL,
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              {
-                fileData: {
-                  fileUri: currentFile.uri!,
-                  mimeType: currentFile.mimeType || 'audio/mp3',
+    const response = await withTimeoutAndRetry(
+      async (sig) => {
+        return ai.models.generateContent({
+          model: APP_CONFIG.TRANSCRIPTION_MODEL,
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  fileData: {
+                    fileUri: currentFile.uri!,
+                    mimeType: currentFile.mimeType || 'audio/mp3',
+                  },
                 },
-              },
-              { text: prompt },
-            ],
-          },
-        ],
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                startSeconds: {
-                  type: Type.NUMBER,
-                  description: '相對於本音訊片段開頭的秒數（數字，從 0 起算）',
-                },
-                speaker: {
-                  type: Type.STRING,
-                  description: '說話者角色，例如：老師、學生A、學生B、未辨識',
-                },
-                topic: {
-                  type: Type.STRING,
-                  description: '此段落的課程主題標題',
-                },
-                text: {
-                  type: Type.STRING,
-                  description: '繁體中文（台灣用語）逐字稿內容',
-                },
-              },
-              required: ['startSeconds', 'speaker', 'topic', 'text'],
+                { text: prompt },
+              ],
             },
+          ],
+          config: {
+            abortSignal: sig,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  startSeconds: {
+                    type: Type.NUMBER,
+                    description: '相對於本音訊片段開頭的秒數（數字，從 0 起算）',
+                  },
+                  speaker: {
+                    type: Type.STRING,
+                    description: '說話者角色，例如：老師、學生A、學生B、未辨識',
+                  },
+                  topic: {
+                    type: Type.STRING,
+                    description: '此段落的課程主題標題',
+                  },
+                  text: {
+                    type: Type.STRING,
+                    description: '繁體中文（台灣用語）逐字稿內容',
+                  },
+                },
+                required: ['startSeconds', 'speaker', 'topic', 'text'],
+              },
+            },
+            ...(params.relaxedSafety
+              ? {
+                  safetySettings: [
+                    {
+                      category: HarmCategory.HARM_CATEGORY_HARASSMENT,
+                      threshold: HarmBlockThreshold.BLOCK_ONLY_HIGH,
+                    },
+                    {
+                      category: HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+                      threshold: HarmBlockThreshold.BLOCK_ONLY_HIGH,
+                    },
+                    {
+                      category: HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
+                      threshold: HarmBlockThreshold.BLOCK_ONLY_HIGH,
+                    },
+                    {
+                      category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
+                      threshold: HarmBlockThreshold.BLOCK_ONLY_HIGH,
+                    },
+                  ],
+                }
+              : {}),
           },
-          ...(params.relaxedSafety
-            ? {
-                safetySettings: [
-                  {
-                    category: HarmCategory.HARM_CATEGORY_HARASSMENT,
-                    threshold: HarmBlockThreshold.BLOCK_ONLY_HIGH,
-                  },
-                  {
-                    category: HarmCategory.HARM_CATEGORY_HATE_SPEECH,
-                    threshold: HarmBlockThreshold.BLOCK_ONLY_HIGH,
-                  },
-                  {
-                    category: HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
-                    threshold: HarmBlockThreshold.BLOCK_ONLY_HIGH,
-                  },
-                  {
-                    category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
-                    threshold: HarmBlockThreshold.BLOCK_ONLY_HIGH,
-                  },
-                ],
-              }
-            : {}),
-        },
-      });
-    });
+        });
+      },
+      { signal: params.signal },
+    );
 
+    if (params.signal?.aborted) {
+      throw new Error('Request timeout aborted');
+    }
     assertNotBlocked(response);
     const parsed = parseJsonSafely<RawModelUtterance[]>(response.text);
     return normalizeSegmentUtterances(
@@ -399,11 +563,15 @@ export async function transcribeSegmentWithFallbacks(params: {
   fetchStartSeconds: number;
   fetchEndSeconds: number;
   segmentIndex: number;
+  signal?: AbortSignal;
 }): Promise<{ utterances: TranscriptUtterance[]; didSubSplit: boolean }> {
   try {
     const utterances = await transcribeSingleAudioRange(params);
     return { utterances, didSubSplit: false };
   } catch (err) {
+    if (params.signal?.aborted) {
+      throw new Error('Request timeout aborted');
+    }
     const msg = String((err as Error)?.message || '').toLowerCase();
 
     // 1. 安全過濾擋下：切換較寬鬆設定重試一次
@@ -427,12 +595,16 @@ export async function transcribeSegmentWithFallbacks(params: {
       );
       const collected: TranscriptUtterance[] = [];
       for (const sub of subRanges) {
+        if (params.signal?.aborted) {
+          throw new Error('Request timeout aborted');
+        }
         const subItems = await transcribeSingleAudioRange({
           sourceFilePath: params.sourceFilePath,
           tempDir: params.tempDir,
           fetchStartSeconds: sub.fetchStartSeconds,
           fetchEndSeconds: sub.fetchEndSeconds,
           segmentIndex: params.segmentIndex,
+          signal: params.signal,
         });
         collected.push(...subItems);
       }
@@ -622,19 +794,18 @@ export async function generateLectureSummary(
 
 export async function generateLectureQuiz(params: {
   utterances: TranscriptUtterance[];
-  summaryText?: string;
+  summary?: SummaryData | null;
   title: string;
   count: number;
   difficulty: QuizDifficulty;
   wrongTopics?: string[];
 }): Promise<{ questions: QuizQuestion[]; flashcards: FlashcardItem[] }> {
   const ai = getAiClient();
-  // 若逐字稿非常長，保留前中後關鍵內容或精簡取樣避免爆 token
-  const rawTranscript = formatTranscriptForPrompt(params.utterances);
-  const contextText =
-    rawTranscript.length > 35_000
-      ? `${params.summaryText ? `【課堂重點摘要】\n${params.summaryText}\n\n` : ''}【課堂逐字稿節錄】\n${rawTranscript.slice(0, 35_000)}`
-      : rawTranscript;
+  const contextText = buildAnalysisContext(
+    params.utterances,
+    params.summary,
+    APP_CONFIG.ANALYSIS_CONTEXT_MAX_CHARS,
+  );
 
   const isSimilarRetry = Boolean(params.wrongTopics && params.wrongTopics.length > 0);
   const prompt = [
@@ -822,11 +993,14 @@ export async function gradeShortAnswer(params: {
 export async function generateCriticalThinking(
   utterances: TranscriptUtterance[],
   title: string,
+  summary?: SummaryData | null,
 ): Promise<CriticalThinkingData> {
   const ai = getAiClient();
-  const rawTranscript = formatTranscriptForPrompt(utterances);
-  const contextText =
-    rawTranscript.length > 35_000 ? rawTranscript.slice(0, 35_000) : rawTranscript;
+  const contextText = buildAnalysisContext(
+    utterances,
+    summary,
+    APP_CONFIG.ANALYSIS_CONTEXT_MAX_CHARS,
+  );
 
   const prompt = [
     `請針對課程《${title}》的錄音內容，進行深度的批判性思考分析（一律使用繁體中文台灣用語）。`,
