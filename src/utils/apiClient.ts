@@ -1,9 +1,11 @@
 import type {
   CriticalThinkingData,
   FlashcardItem,
+  LectureSource,
   PlainErrorDetail,
   QuizDifficulty,
   QuizQuestion,
+  ResolvedSourceResult,
   SegmentTask,
   SummaryData,
   TranscriptUtterance,
@@ -25,6 +27,12 @@ export interface UploadAudioResponse {
     quiz: string;
     criticalThinking: string;
   };
+}
+
+export interface RemoteDownloadResult extends UploadAudioResponse {
+  fileName: string;
+  fileSize: number;
+  mimeType: string;
 }
 
 export class ApiClientError extends Error {
@@ -264,15 +272,152 @@ interface SegmentJobPollResponse {
   utterances?: TranscriptUtterance[];
   didSubSplit?: boolean;
   durationMs?: number;
+  modelUsed?: string;
   error?: PlainErrorDetail;
 }
 
+export async function resolveSourceUrlApi(url: string): Promise<ResolvedSourceResult> {
+  return postJson<ResolvedSourceResult>('/api/source/resolve', { url }, '解析連結', 45_000);
+}
+
+interface DownloadJobPollResponse {
+  jobId: string;
+  status: 'downloading' | 'probing' | 'done' | 'failed';
+  downloadedBytes: number;
+  totalBytes: number | null;
+  elapsedMs: number;
+  result?: RemoteDownloadResult;
+  error?: PlainErrorDetail;
+}
+
+export async function downloadRemoteAudioWithProgress(
+  params: { audioUrl: string; fileNameHint?: string },
+  onProgress: (info: {
+    percent: number;
+    downloadedBytes: number;
+    totalBytes: number | null;
+    status: 'downloading' | 'probing';
+  }) => void,
+): Promise<RemoteDownloadResult> {
+  const { jobId } = await postJson<{ jobId: string }>(
+    '/api/source/download',
+    params,
+    '啟動遠端音檔下載',
+    30_000,
+  );
+
+  let transientFailures = 0;
+  while (true) {
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    let jobResp: DownloadJobPollResponse;
+    try {
+      jobResp = await getJson<DownloadJobPollResponse>(
+        `/api/source/download/${encodeURIComponent(jobId)}`,
+        '下載遠端音檔',
+        30_000,
+      );
+      transientFailures = 0;
+    } catch (err) {
+      if (
+        err instanceof ApiClientError &&
+        (err.plainError.code === 'NETWORK_INTERRUPTED' ||
+          err.plainError.code === 'REQUEST_TIMEOUT') &&
+        transientFailures < 3
+      ) {
+        transientFailures += 1;
+        continue;
+      }
+      throw err;
+    }
+
+    if (jobResp.status === 'downloading' || jobResp.status === 'probing') {
+      const pct =
+        jobResp.status === 'probing'
+          ? 99
+          : jobResp.totalBytes && jobResp.totalBytes > 0
+            ? Math.min(98, Math.round((jobResp.downloadedBytes / jobResp.totalBytes) * 98))
+            : 0;
+      onProgress({
+        percent: pct,
+        downloadedBytes: jobResp.downloadedBytes,
+        totalBytes: jobResp.totalBytes,
+        status: jobResp.status,
+      });
+      continue;
+    }
+
+    if (jobResp.status === 'done' && jobResp.result) {
+      onProgress({
+        percent: 100,
+        downloadedBytes: jobResp.result.fileSize,
+        totalBytes: jobResp.result.fileSize,
+        status: 'probing',
+      });
+      return jobResp.result;
+    }
+
+    throw new ApiClientError(
+      jobResp.error ||
+        mapErrorToPlainChinese({
+          status: 500,
+          message: 'Remote audio download failed',
+          stage: '下載遠端音檔',
+        }),
+    );
+  }
+}
+
+export async function fetchServerAudioBlob(
+  serverSessionId: string,
+  fileSize: number,
+  mimeType: string,
+  onProgress?: (percent: number) => void,
+): Promise<Blob> {
+  const url = `/api/audio/session/${encodeURIComponent(serverSessionId)}/file`;
+  const chunkBytes = APP_CONFIG.UPLOAD_CHUNK_BYTES;
+
+  if (!fileSize || fileSize <= chunkBytes) {
+    const resp = await fetch(url);
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status} fetching cached audio`);
+    }
+    const buf = await resp.arrayBuffer();
+    onProgress?.(100);
+    return new Blob([buf], { type: mimeType || 'audio/mpeg' });
+  }
+
+  const parts: ArrayBuffer[] = [];
+  let offset = 0;
+  while (offset < fileSize) {
+    const end = Math.min(fileSize - 1, offset + chunkBytes - 1);
+    const resp = await fetch(url, {
+      headers: { Range: `bytes=${offset}-${end}` },
+    });
+    if (!resp.ok && resp.status !== 206) {
+      throw new Error(`HTTP ${resp.status} fetching audio chunk`);
+    }
+    const buf = await resp.arrayBuffer();
+    if (buf.byteLength === 0) break;
+    parts.push(buf);
+    offset += buf.byteLength;
+    onProgress?.(Math.min(100, Math.round((offset / fileSize) * 100)));
+  }
+  return new Blob(parts, { type: mimeType || 'audio/mpeg' });
+}
+
 export async function transcribeSegmentApi(params: {
-  serverSessionId: string;
+  serverSessionId?: string;
+  source?: LectureSource;
   segmentIndex: number;
   fetchStartSeconds: number;
   fetchEndSeconds: number;
-}): Promise<{ utterances: TranscriptUtterance[]; didSubSplit: boolean; durationMs: number }> {
+  model?: string;
+}): Promise<{
+  utterances: TranscriptUtterance[];
+  didSubSplit: boolean;
+  durationMs: number;
+  modelUsed?: string;
+}> {
   const stage = `第 ${params.segmentIndex + 1} 段轉錄`;
   const { jobId } = await postJson<{ jobId: string }>(
     '/api/audio/transcribe-segment',
@@ -319,6 +464,7 @@ export async function transcribeSegmentApi(params: {
         utterances: jobResp.utterances || [],
         didSubSplit: Boolean(jobResp.didSubSplit),
         durationMs: Number(jobResp.durationMs ?? jobResp.elapsedMs ?? 1),
+        modelUsed: jobResp.modelUsed,
       };
     }
 
@@ -342,8 +488,9 @@ export async function deleteServerAudioSession(serverSessionId: string): Promise
 export async function generateSummaryApi(
   utterances: TranscriptUtterance[],
   title: string,
+  model?: string,
 ): Promise<{ summary: SummaryData }> {
-  return postJson('/api/analyze/summary', { utterances, title }, '產生重點整理', 180_000);
+  return postJson('/api/analyze/summary', { utterances, title, model }, '產生重點整理', 180_000);
 }
 
 export async function generateQuizApi(params: {
@@ -353,6 +500,7 @@ export async function generateQuizApi(params: {
   count: number;
   difficulty: QuizDifficulty;
   wrongTopics?: string[];
+  model?: string;
 }): Promise<{ questions: QuizQuestion[]; flashcards: FlashcardItem[] }> {
   return postJson(
     '/api/analyze/quiz',
@@ -375,10 +523,11 @@ export async function generateCriticalThinkingApi(
   utterances: TranscriptUtterance[],
   title: string,
   summary?: SummaryData | null,
+  model?: string,
 ): Promise<{ criticalThinking: CriticalThinkingData }> {
   return postJson(
     '/api/analyze/critical',
-    { utterances, title, summary: summary ?? null },
+    { utterances, title, summary: summary ?? null, model },
     '產生批判性思考',
     180_000,
   );

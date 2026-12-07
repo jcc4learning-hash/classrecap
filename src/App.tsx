@@ -15,15 +15,23 @@ import type {
   QuizAttempt,
   QuizDifficulty,
   QuizQuestion,
+  ResolvedEpisode,
+  ResolvedSourceResult,
   SegmentTask,
 } from './types/lecture';
 import {
+  addYoutubeDailyUsageSeconds,
+  applyQuotaPauseToSegments,
+  buildQuotaPauseInfo,
+  buildSegmentPlan,
   countCompletedSegments,
   estimatePostAnalysisRemainingSeconds,
   estimateRemainingSeconds,
+  formatBytesZh,
   formatPostAnalysisEstimateZh,
   getAnalysisStaleness,
   isAudioDurationMismatch,
+  isPausableQuotaCode,
   mapErrorToPlainChinese,
   mergeSegmentTranscripts,
   secondsToHms,
@@ -46,6 +54,8 @@ import {
   ApiClientError,
   critiqueSocraticApi,
   deleteServerAudioSession,
+  downloadRemoteAudioWithProgress,
+  fetchServerAudioBlob,
   fetchServerHealthApi,
   generateCriticalThinkingApi,
   generateQuizApi,
@@ -54,12 +64,19 @@ import {
   transcribeSegmentApi,
   uploadAudioWithProgress,
 } from './utils/apiClient';
+import {
+  HtmlAudioController,
+  type PlayerController,
+  type YouTubeController,
+} from './utils/playerController';
 import { AudioPlayerBar } from './components/AudioPlayerBar';
+import { YouTubePlayerBar } from './components/YouTubePlayerBar';
 import { UploadAndProgress } from './components/UploadAndProgress';
 import { TranscriptTab } from './components/TranscriptTab';
 import { SummaryTab } from './components/SummaryTab';
 import { QuizTab } from './components/QuizTab';
 import { CriticalThinkingTab } from './components/CriticalThinkingTab';
+import { QuotaPauseCard } from './components/QuotaPauseCard';
 import { PrintableReport, type PdfExportScope } from './components/PrintableReport';
 
 type WorkspaceTab = 'transcript' | 'summary' | 'quiz' | 'critical';
@@ -74,6 +91,7 @@ export default function App() {
   const [uploadError, setUploadError] = useState<PlainErrorDetail | null>(null);
 
   const [isProcessing, setIsProcessing] = useState(false);
+  const [testModeOnlyFirst5Min, setTestModeOnlyFirst5Min] = useState(false);
   const [etaSeconds, setEtaSeconds] = useState<number | null>(null);
   const [postAnalysisNote, setPostAnalysisNote] = useState<string | null>(null);
   const [serverHealth, setServerHealth] = useState<ServerHealthStatus | null>(null);
@@ -90,8 +108,10 @@ export default function App() {
   const [showExportModal, setShowExportModal] = useState(false);
   const [exportScope, setExportScope] = useState<PdfExportScope>('all');
 
-  // 共用音訊播放器狀態
+  // 共用音訊／影片播放器狀態（統一透過 PlayerController 介面操作）
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const playerControllerRef = useRef<PlayerController | null>(null);
+  const ytTimeUnsubRef = useRef<(() => void) | null>(null);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const [currentTime, setCurrentTime] = useState(0);
   const [audioDuration, setAudioDuration] = useState(0);
@@ -101,6 +121,53 @@ export default function App() {
   const sessionRef = useRef<LectureSession | null>(null);
   sessionRef.current = activeSession;
   const activeSegmentStartedAtRef = useRef<number | null>(null);
+
+  const isYoutubeSession = activeSession?.source?.type === 'youtube';
+  const externalWatchVideoId =
+    isYoutubeSession && activeSession?.source?.embedDisabled
+      ? activeSession.source.videoId
+      : undefined;
+
+  // 為音訊與 Podcast 模式建立 HtmlAudioController；切換為 YouTube 時由 YouTubePlayerBar 接管
+  useEffect(() => {
+    if (isYoutubeSession) {
+      return;
+    }
+    const audioEl = audioRef.current;
+    if (!audioEl) return;
+
+    const controller = new HtmlAudioController(audioEl, {
+      onPlayStateChange: (playing) => setIsPlaying(playing),
+      onDurationChange: (dur) => setAudioDuration(dur),
+      onRateChange: (rate) => setPlaybackRate(rate),
+    });
+    controller.setRate(playbackRate);
+    const unsub = controller.onTimeUpdate((sec) => setCurrentTime(sec));
+    playerControllerRef.current = controller;
+
+    return () => {
+      unsub();
+      controller.destroy();
+      if (playerControllerRef.current === controller) {
+        playerControllerRef.current = null;
+      }
+    };
+  }, [isYoutubeSession, audioUrl]);
+
+  const handleYoutubeControllerReady = useCallback((ytCtrl: YouTubeController | null) => {
+    if (ytTimeUnsubRef.current) {
+      ytTimeUnsubRef.current();
+      ytTimeUnsubRef.current = null;
+    }
+    if (!ytCtrl) {
+      if (playerControllerRef.current && !(playerControllerRef.current instanceof HtmlAudioController)) {
+        playerControllerRef.current = null;
+      }
+      return;
+    }
+    ytTimeUnsubRef.current = ytCtrl.onTimeUpdate((sec) => setCurrentTime(sec));
+    playerControllerRef.current = ytCtrl;
+  }, []);
 
   // 處理期間防止誤關分頁
   useEffect(() => {
@@ -220,29 +287,42 @@ export default function App() {
   };
 
   const handleSeekAndPlay = useCallback((seconds: number) => {
-    const audio = audioRef.current;
-    if (!audio) return;
-    audio.currentTime = Math.max(0, seconds);
-    setCurrentTime(Math.max(0, seconds));
-    audio.play().catch(() => {});
+    const ctrl = playerControllerRef.current;
+    if (!ctrl) return;
+    const safe = Math.max(0, seconds);
+    ctrl.seek(safe);
+    setCurrentTime(safe);
+    ctrl.play();
   }, []);
 
-  const handleTogglePlay = () => {
-    const audio = audioRef.current;
-    if (!audio) return;
-    if (audio.paused) {
-      audio.play().catch(() => {});
+  const handleTogglePlay = useCallback(() => {
+    const ctrl = playerControllerRef.current;
+    if (!ctrl) return;
+    if (isPlaying) {
+      ctrl.pause();
     } else {
-      audio.pause();
+      ctrl.play();
     }
-  };
+  }, [isPlaying]);
 
-  const handleRateChange = (rate: number) => {
+  const handleRateChange = useCallback((rate: number) => {
     setPlaybackRate(rate);
-    if (audioRef.current) {
-      audioRef.current.playbackRate = rate;
+    playerControllerRef.current?.setRate(rate);
+  }, []);
+
+  const handleYoutubeEmbedDisabled = useCallback(() => {
+    const current = sessionRef.current;
+    if (!current || current.source?.type !== 'youtube' || current.source.embedDisabled) {
+      return;
     }
-  };
+    void persistAndSetSession({
+      ...current,
+      source: {
+        ...current.source,
+        embedDisabled: true,
+      },
+    });
+  }, [persistAndSetSession]);
 
   const handleReattachAudio = async (file: File) => {
     if (!activeSession) return;
@@ -265,13 +345,117 @@ export default function App() {
 
   /**
    * 確保伺服器端有有效的暫存音檔；若 serverSessionId 遺失或過期，
-   * 從 IndexedDB 取出原音檔自動重新上傳並比對音檔長度（容許誤差 ±2 秒）。
+   * 從 IndexedDB 取出原音檔自動重新上傳（或若來源為 Podcast 網址且本機無暫存則自動重新下載），並比對音檔長度（容許誤差 ±2 秒）。
+   * 若為 YouTube 來源，完全不需上傳音檔，直接返回原 session。
    */
   const ensureServerAudio = async (
     session: LectureSession,
   ): Promise<LectureSession | null> => {
+    if (session.source?.type === 'youtube') {
+      return session;
+    }
+
     const blob = await getAudioBlobFromDb(session.id);
     if (!blob) {
+      if (session.source?.type === 'podcast_url' && session.source.url) {
+        setUploadError(null);
+        setActiveSession((prev) =>
+          prev && prev.id === session.id
+            ? {
+                ...prev,
+                status: 'uploading',
+                uploadPercent: 0,
+                error: undefined,
+                stageLabel: '伺服器暫存已過期，正在從原始連結重新下載音檔…',
+              }
+            : prev,
+        );
+        try {
+          const dlRes = await downloadRemoteAudioWithProgress(
+            {
+              audioUrl: session.source.url,
+              fileNameHint: session.fileName,
+            },
+            (info) => {
+              setActiveSession((prev) =>
+                prev && prev.id === session.id
+                  ? {
+                      ...prev,
+                      status: 'uploading',
+                      uploadPercent: info.percent,
+                      stageLabel:
+                        info.status === 'probing'
+                          ? '正在驗證重新下載的音檔長度…'
+                          : `伺服器暫存已過期，正在重新下載音檔（${info.percent}%）`,
+                    }
+                  : prev,
+              );
+            },
+          );
+
+          if (isAudioDurationMismatch(session.durationSeconds, dlRes.durationSeconds, 2)) {
+            deleteServerAudioSession(dlRes.serverSessionId);
+            const mismatchErr: PlainErrorDetail = {
+              whatHappened: '音檔與原先不同，時間戳可能對不上',
+              possibleCause: `原本分析的音檔長度為 ${secondsToHms(session.durationSeconds)}，但這次從原始網址取得的音檔長度為 ${secondsToHms(dlRes.durationSeconds)}，差距超過 2 秒。`,
+              suggestedAction: '來源音檔可能已更新剪輯版本，建議重新建立一份分析筆記。',
+              code: 'AUDIO_DURATION_MISMATCH',
+              timestamp: new Date().toLocaleString('zh-TW', { hour12: false }),
+            };
+            setUploadError(mismatchErr);
+            await persistAndSetSession({
+              ...session,
+              serverSessionId: undefined,
+              status: session.transcript.length > 0 ? 'partial_failed' : 'failed',
+              stageLabel: '音檔與原先不同，已停止接續處理',
+              error: mismatchErr,
+            });
+            return null;
+          }
+
+          try {
+            const cachedBlob = await fetchServerAudioBlob(
+              dlRes.serverSessionId,
+              dlRes.fileSize,
+              dlRes.mimeType,
+            );
+            await saveAudioBlobToDb(session.id, cachedBlob);
+            attachAudioUrl(cachedBlob);
+          } catch {
+            // IndexedDB 寫入失敗不阻擋轉錄繼續
+          }
+
+          const refreshed: LectureSession = {
+            ...session,
+            serverSessionId: dlRes.serverSessionId,
+            uploadPercent: 100,
+            status: 'transcribing',
+            error: undefined,
+            stageLabel: '音檔已重新取得就緒，繼續分段轉錄…',
+          };
+          await persistAndSetSession(refreshed);
+          return refreshed;
+        } catch (err) {
+          const plain =
+            err instanceof ApiClientError
+              ? err.plainError
+              : mapErrorToPlainChinese({
+                  message: (err as Error)?.message,
+                  stage: '重新下載遠端音檔',
+                  fileNameHint: session.fileName,
+                });
+          setUploadError(plain);
+          await persistAndSetSession({
+            ...session,
+            serverSessionId: undefined,
+            status: session.transcript.length > 0 ? 'partial_failed' : 'failed',
+            stageLabel: '重新下載遠端音檔失敗',
+            error: plain,
+          });
+          return null;
+        }
+      }
+
       const missingErr: PlainErrorDetail = {
         whatHappened: '找不到瀏覽器暫存的原始音檔，無法自動重新上傳至伺服器',
         possibleCause:
@@ -393,13 +577,56 @@ export default function App() {
     }
   };
 
+  const pauseSessionForQuota = useCallback(
+    async (
+      session: LectureSession,
+      plainError: PlainErrorDetail,
+      pausedStage: 'transcribing' | 'summarizing' | 'quizzing' | 'critical',
+      failedSegmentIndex?: number,
+    ) => {
+      const quotaPause = buildQuotaPauseInfo(plainError, pausedStage);
+      let nextSegments = session.segments;
+      let nextTranscript = session.transcript;
+      if (pausedStage === 'transcribing' && typeof failedSegmentIndex === 'number') {
+        nextSegments = applyQuotaPauseToSegments(session.segments, failedSegmentIndex);
+        nextTranscript = mergeSegmentTranscripts(nextSegments);
+      }
+
+      const pausedSession: LectureSession = {
+        ...session,
+        status: 'paused_quota',
+        stageLabel: quotaPause.reason,
+        segments: nextSegments,
+        transcript: nextTranscript,
+        quotaPause,
+        lastPerDayQuotaPause:
+          quotaPause.kind === 'per_day'
+            ? { since: quotaPause.since, resumeAtMs: quotaPause.resumeAtMs }
+            : session.lastPerDayQuotaPause,
+        error: undefined,
+      };
+
+      activeSegmentStartedAtRef.current = null;
+      setEtaSeconds(null);
+      setPostAnalysisNote(null);
+      setUploadError(null);
+      setIsProcessing(false);
+      await persistAndSetSession(pausedSession);
+    },
+    [persistAndSetSession],
+  );
+
   // 執行指定分段列表的轉錄與後續分析流程
   const runSegmentsAndAnalysis = async (
     initialSession: LectureSession,
     targetIndices: number[],
   ) => {
     setIsProcessing(true);
-    let working = { ...initialSession };
+    let working: LectureSession = {
+      ...initialSession,
+      quotaPause: undefined,
+      error: undefined,
+    };
     let autoReuploadCount = 0;
     const actualPostDurationsMs: Partial<Record<PostAnalysisStage, number>> = {};
 
@@ -448,12 +675,14 @@ export default function App() {
       formatPostAnalysisEstimateZh(getPlannedPostStages(working), actualPostDurationsMs),
     );
 
+    const isYoutube = working.source?.type === 'youtube';
+
     for (const idx of targetIndices) {
       const seg = working.segments[idx];
       if (!seg) continue;
 
       while (true) {
-        if (!working.serverSessionId) {
+        if (!isYoutube && !working.serverSessionId) {
           if (autoReuploadCount >= APP_CONFIG.MAX_AUTO_REUPLOADS) {
             const expiredErr = mapErrorToPlainChinese({
               status: 404,
@@ -481,11 +710,13 @@ export default function App() {
           working = reuploaded;
         }
 
-        const serverSessionId = working.serverSessionId!;
+        const serverSessionId = working.serverSessionId;
         working = {
           ...working,
           status: 'transcribing',
-          stageLabel: `第 ${idx + 1} / ${working.segments.length} 段轉錄中（背景執行並每 3 秒更新）`,
+          stageLabel: isYoutube
+            ? `第 ${idx + 1} / ${working.segments.length} 段 YouTube 影片分段轉錄中…`
+            : `第 ${idx + 1} / ${working.segments.length} 段轉錄中（背景執行並每 3 秒更新）`,
           segments: working.segments.map((s) =>
             s.index === idx ? { ...s, status: 'processing', error: undefined } : s,
           ),
@@ -496,11 +727,17 @@ export default function App() {
         try {
           const res = await transcribeSegmentApi({
             serverSessionId,
+            source: isYoutube ? working.source : undefined,
             segmentIndex: seg.index,
             fetchStartSeconds: seg.fetchStartSeconds,
             fetchEndSeconds: seg.fetchEndSeconds,
+            model: working.modelOverride,
           });
           activeSegmentStartedAtRef.current = null;
+
+          if (isYoutube) {
+            addYoutubeDailyUsageSeconds(Math.max(1, seg.endSeconds - seg.startSeconds));
+          }
 
           const updatedSegments: SegmentTask[] = working.segments.map((s) =>
             s.index === idx
@@ -508,6 +745,7 @@ export default function App() {
                   ...s,
                   status: 'done',
                   durationMs: res.durationMs,
+                  modelUsed: res.modelUsed ?? working.modelOverride ?? s.modelUsed,
                   utterances: res.utterances,
                   error: undefined,
                 }
@@ -525,6 +763,7 @@ export default function App() {
         } catch (err) {
           activeSegmentStartedAtRef.current = null;
           if (
+            !isYoutube &&
             err instanceof ApiClientError &&
             err.plainError.code === 'SESSION_EXPIRED' &&
             autoReuploadCount < APP_CONFIG.MAX_AUTO_REUPLOADS
@@ -552,6 +791,12 @@ export default function App() {
                   stage: '轉錄',
                   segmentRange: `第 ${idx + 1} 段`,
                 });
+
+          // 遇到「每日額度用完」或「花費上限已達」：不重試、不把後續片段跑過一遍，直接暫停並保留進度
+          if (isPausableQuotaCode(plain.code)) {
+            await pauseSessionForQuota(working, plain, 'transcribing', idx);
+            return;
+          }
 
           const updatedSegments: SegmentTask[] = working.segments.map((s) =>
             s.index === idx ? { ...s, status: 'failed', error: plain } : s,
@@ -601,7 +846,11 @@ export default function App() {
       await persistAndSetSession(working);
       const stageStart = Date.now();
       try {
-        const { summary } = await generateSummaryApi(working.transcript, working.title);
+        const { summary } = await generateSummaryApi(
+          working.transcript,
+          working.title,
+          working.modelOverride,
+        );
         actualPostDurationsMs.summary = Date.now() - stageStart;
         working = {
           ...working,
@@ -613,7 +862,18 @@ export default function App() {
         };
         await persistAndSetSession(working);
       } catch (err) {
-        if (err instanceof ApiClientError) setSummaryError(err.plainError);
+        const plain =
+          err instanceof ApiClientError
+            ? err.plainError
+            : mapErrorToPlainChinese({
+                message: (err as Error)?.message,
+                stage: '產生重點整理',
+              });
+        if (isPausableQuotaCode(plain.code)) {
+          await pauseSessionForQuota(working, plain, 'summarizing');
+          return;
+        }
+        setSummaryError(plain);
       }
     }
 
@@ -635,6 +895,7 @@ export default function App() {
           title: working.title,
           count: targetCount,
           difficulty: targetDifficulty,
+          model: working.modelOverride,
         });
         actualPostDurationsMs.quiz = Date.now() - stageStart;
         working = {
@@ -655,7 +916,18 @@ export default function App() {
         };
         await persistAndSetSession(working);
       } catch (err) {
-        if (err instanceof ApiClientError) setQuizError(err.plainError);
+        const plain =
+          err instanceof ApiClientError
+            ? err.plainError
+            : mapErrorToPlainChinese({
+                message: (err as Error)?.message,
+                stage: '產生模擬考題',
+              });
+        if (isPausableQuotaCode(plain.code)) {
+          await pauseSessionForQuota(working, plain, 'quizzing');
+          return;
+        }
+        setQuizError(plain);
       }
     }
 
@@ -670,6 +942,7 @@ export default function App() {
           working.transcript,
           working.title,
           working.summary ?? null,
+          working.modelOverride,
         );
         actualPostDurationsMs.critical = Date.now() - stageStart;
         working = {
@@ -682,7 +955,18 @@ export default function App() {
         };
         await persistAndSetSession(working);
       } catch (err) {
-        if (err instanceof ApiClientError) setCriticalError(err.plainError);
+        const plain =
+          err instanceof ApiClientError
+            ? err.plainError
+            : mapErrorToPlainChinese({
+                message: (err as Error)?.message,
+                stage: '產生批判性思考',
+              });
+        if (isPausableQuotaCode(plain.code)) {
+          await pauseSessionForQuota(working, plain, 'critical');
+          return;
+        }
+        setCriticalError(plain);
       }
     }
 
@@ -690,6 +974,7 @@ export default function App() {
       ...working,
       status: hasAnyFailed ? 'partial_failed' : 'completed',
       stageLabel: hasAnyFailed ? '部分片段失敗（可單獨重跑失敗片段）' : '全部分析完成',
+      quotaPause: undefined,
     };
     await persistAndSetSession(working);
     setIsProcessing(false);
@@ -758,11 +1043,21 @@ export default function App() {
         );
       });
 
+      const effectiveSegments = testModeOnlyFirst5Min
+        ? buildSegmentPlan(
+            Math.min(uploadRes.durationSeconds, APP_CONFIG.TEST_MODE_DURATION_SECONDS),
+            APP_CONFIG.SEGMENT_DURATION_SECONDS,
+            APP_CONFIG.SEGMENT_OVERLAP_SECONDS,
+          )
+        : uploadRes.segments;
+
       currentSession = {
         ...currentSession,
+        source: { type: 'upload' },
+        testModeOnlyFirst5Min,
         serverSessionId: uploadRes.serverSessionId,
         durationSeconds: uploadRes.durationSeconds,
-        segments: uploadRes.segments,
+        segments: effectiveSegments,
         uploadPercent: 100,
         status: 'transcribing',
         stageLabel: '音檔已就緒，開始分段轉錄…',
@@ -770,7 +1065,7 @@ export default function App() {
       setAudioDuration(uploadRes.durationSeconds);
       await persistAndSetSession(currentSession);
 
-      const allIndices = uploadRes.segments.map((s) => s.index);
+      const allIndices = effectiveSegments.map((s) => s.index);
       await runSegmentsAndAnalysis(currentSession, allIndices);
     } catch (err) {
       const plain =
@@ -793,6 +1088,203 @@ export default function App() {
     }
   };
 
+  // 從 Podcast RSS / 直接音檔網址下載並分析
+  const handleStartRemoteAudio = async (params: {
+    resolved: ResolvedSourceResult;
+    episode?: ResolvedEpisode;
+  }) => {
+    const audioUrl = params.episode?.audioUrl || params.resolved.audioUrl;
+    if (!audioUrl) return;
+
+    setUploadError(null);
+    setSummaryError(null);
+    setQuizError(null);
+    setCriticalError(null);
+
+    const sessionId = `lec-${Date.now()}`;
+    const displayTitle = params.episode?.title || params.resolved.title || '網路音檔';
+
+    let currentSession: LectureSession = {
+      id: sessionId,
+      title: displayTitle,
+      fileName: displayTitle,
+      fileSize: params.episode?.sizeBytes || params.resolved.sizeBytes || 0,
+      mimeType: params.episode?.mimeType || params.resolved.mimeType || 'audio/mpeg',
+      durationSeconds: params.episode?.durationSeconds || params.resolved.durationSeconds || 0,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      processingStrategy:
+        '遠端串流下載至伺服器驗證音訊後，以每 10 分鐘分段轉錄並同步儲存至瀏覽器 IndexedDB。',
+      source: {
+        type: 'podcast_url',
+        url: audioUrl,
+        feedTitle: params.resolved.feedTitle,
+        episodeTitle: params.episode?.title || params.resolved.title,
+        publishedAt: params.episode?.publishedAt,
+      },
+      testModeOnlyFirst5Min,
+      status: 'uploading',
+      stageLabel: '正在從網址下載音檔至伺服器…',
+      uploadPercent: 0,
+      segments: [],
+      transcript: [],
+    };
+
+    setIsProcessing(true);
+    setEtaSeconds(null);
+    setActiveSession(currentSession);
+    attachAudioUrl(undefined);
+
+    try {
+      const dlRes = await downloadRemoteAudioWithProgress(
+        { audioUrl, fileNameHint: displayTitle },
+        (info) => {
+          setActiveSession((prev) =>
+            prev && prev.id === sessionId
+              ? {
+                  ...prev,
+                  uploadPercent: info.percent,
+                  stageLabel:
+                    info.status === 'probing'
+                      ? '下載完成，正在驗證音檔格式與總長度…'
+                      : info.totalBytes
+                        ? `正在下載遠端音檔（${info.percent}% · ${formatBytesZh(info.downloadedBytes)} / ${formatBytesZh(info.totalBytes)}）`
+                        : `正在下載遠端音檔（已下載 ${formatBytesZh(info.downloadedBytes)}）`,
+                }
+              : prev,
+          );
+        },
+      );
+
+      setActiveSession((prev) =>
+        prev && prev.id === sessionId
+          ? {
+              ...prev,
+              stageLabel: '正在將音檔快取至瀏覽器供離線回聽…',
+            }
+          : prev,
+      );
+
+      try {
+        const audioBlob = await fetchServerAudioBlob(
+          dlRes.serverSessionId,
+          dlRes.fileSize,
+          dlRes.mimeType,
+        );
+        await saveAudioBlobToDb(sessionId, audioBlob);
+        attachAudioUrl(audioBlob);
+      } catch {
+        // 若瀏覽器暫存空間不足，不阻擋伺服器端繼續轉錄
+      }
+
+      const effectiveSegments = testModeOnlyFirst5Min
+        ? buildSegmentPlan(
+            Math.min(dlRes.durationSeconds, APP_CONFIG.TEST_MODE_DURATION_SECONDS),
+            APP_CONFIG.SEGMENT_DURATION_SECONDS,
+            APP_CONFIG.SEGMENT_OVERLAP_SECONDS,
+          )
+        : dlRes.segments;
+
+      currentSession = {
+        ...currentSession,
+        serverSessionId: dlRes.serverSessionId,
+        fileSize: dlRes.fileSize,
+        mimeType: dlRes.mimeType,
+        durationSeconds: dlRes.durationSeconds,
+        segments: effectiveSegments,
+        uploadPercent: 100,
+        status: 'transcribing',
+        stageLabel: '遠端音檔已就緒，開始分段轉錄…',
+      };
+      setAudioDuration(dlRes.durationSeconds);
+      await persistAndSetSession(currentSession);
+
+      await runSegmentsAndAnalysis(
+        currentSession,
+        effectiveSegments.map((s) => s.index),
+      );
+    } catch (err) {
+      const plain =
+        err instanceof ApiClientError
+          ? err.plainError
+          : mapErrorToPlainChinese({
+              message: (err as Error)?.message,
+              stage: '下載並解析遠端音檔',
+              fileNameHint: displayTitle,
+            });
+      setUploadError(plain);
+      currentSession = {
+        ...currentSession,
+        status: 'failed',
+        stageLabel: '遠端音檔下載或解析失敗',
+        error: plain,
+      };
+      await persistAndSetSession(currentSession);
+      setIsProcessing(false);
+    }
+  };
+
+  // YouTube 公開影片分析（不下載影片，直接分段由 Gemini videoMetadata 轉錄）
+  const handleStartYoutube = async (params: {
+    resolved: ResolvedSourceResult;
+    durationSeconds: number;
+    embedDisabled?: boolean;
+  }) => {
+    if (!params.resolved.videoId || !params.resolved.canonicalUrl) return;
+
+    setUploadError(null);
+    setSummaryError(null);
+    setQuizError(null);
+    setCriticalError(null);
+
+    const sessionId = `lec-${Date.now()}`;
+    const targetDuration = testModeOnlyFirst5Min
+      ? Math.min(params.durationSeconds, APP_CONFIG.TEST_MODE_DURATION_SECONDS)
+      : params.durationSeconds;
+
+    const segments = buildSegmentPlan(
+      targetDuration,
+      APP_CONFIG.SEGMENT_DURATION_SECONDS,
+      APP_CONFIG.SEGMENT_OVERLAP_SECONDS,
+    );
+
+    const youtubeSession: LectureSession = {
+      id: sessionId,
+      title: params.resolved.title || 'YouTube 影片',
+      fileName: params.resolved.title || `YouTube (${params.resolved.videoId})`,
+      fileSize: 0,
+      mimeType: 'video/youtube',
+      durationSeconds: params.durationSeconds,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      processingStrategy:
+        '使用 Gemini 影片分段位置標記（videoMetadata）直接分段分析 YouTube 公開影片，不於本機或伺服器下載影片檔案。',
+      source: {
+        type: 'youtube',
+        url: params.resolved.canonicalUrl,
+        videoId: params.resolved.videoId,
+        channelTitle: params.resolved.channelTitle,
+        episodeTitle: params.resolved.title,
+        thumbnailUrl: params.resolved.thumbnailUrl,
+        embedDisabled: Boolean(params.embedDisabled),
+      },
+      testModeOnlyFirst5Min,
+      status: 'transcribing',
+      stageLabel: '正在準備 YouTube 影片分段轉錄…',
+      uploadPercent: 100,
+      segments,
+      transcript: [],
+    };
+
+    attachAudioUrl(undefined);
+    setAudioDuration(params.durationSeconds);
+    await persistAndSetSession(youtubeSession);
+    await runSegmentsAndAnalysis(
+      youtubeSession,
+      segments.map((s) => s.index),
+    );
+  };
+
   const handleRetryFailedSegments = async () => {
     if (!activeSession || isProcessing) return;
     const failedIndices = activeSession.segments
@@ -801,7 +1293,7 @@ export default function App() {
     if (!failedIndices.length) return;
 
     let sessionToRun = activeSession;
-    if (!sessionToRun.serverSessionId) {
+    if (sessionToRun.source?.type !== 'youtube' && !sessionToRun.serverSessionId) {
       setIsProcessing(true);
       const ensured = await ensureServerAudio(sessionToRun);
       if (!ensured) {
@@ -814,6 +1306,191 @@ export default function App() {
     await runSegmentsAndAnalysis(sessionToRun, failedIndices);
   };
 
+  // 換用其他模型（只影響後續未完成的段落與分析）
+  const handleSwitchModel = async (modelId: string) => {
+    const current = sessionRef.current;
+    if (!current || isProcessing) return;
+    const trimmed = modelId.trim();
+    if (!trimmed) return;
+    await persistAndSetSession({
+      ...current,
+      modelOverride: trimmed,
+    });
+  };
+
+  // 額度恢復後（或使用者確認強制）接續處理所有未完成的段落與後續分析
+  const handleContinueAfterRecovery = async () => {
+    const current = sessionRef.current;
+    if (!current || isProcessing) return;
+
+    const pendingIndices = current.segments
+      .filter((s) => s.status === 'pending' || s.status === 'failed' || s.status === 'processing')
+      .map((s) => s.index);
+
+    let sessionToRun: LectureSession = {
+      ...current,
+      quotaPause: undefined,
+      error: undefined,
+    };
+
+    if (
+      pendingIndices.length > 0 &&
+      sessionToRun.source?.type !== 'youtube' &&
+      !sessionToRun.serverSessionId
+    ) {
+      setIsProcessing(true);
+      const ensured = await ensureServerAudio(sessionToRun);
+      if (!ensured) {
+        setIsProcessing(false);
+        return;
+      }
+      sessionToRun = ensured;
+    }
+
+    await runSegmentsAndAnalysis(sessionToRun, pendingIndices);
+  };
+
+  // 「現在重試一次」：只先送 1 筆探測請求（下一段或目前分析階段），成功才繼續剩餘工作
+  const handleRetryProbeOnce = async () => {
+    const current = sessionRef.current;
+    if (!current || isProcessing) return;
+
+    const pendingIndices = current.segments
+      .filter((s) => s.status === 'pending' || s.status === 'failed' || s.status === 'processing')
+      .map((s) => s.index);
+
+    // 若已無未完成段落，代表暫停在重點整理／出題／批判性思考階段，直接從下一個待完成分析階段開始探測
+    if (pendingIndices.length === 0) {
+      await runSegmentsAndAnalysis(
+        {
+          ...current,
+          quotaPause: undefined,
+          error: undefined,
+        },
+        [],
+      );
+      return;
+    }
+
+    const probeIdx = pendingIndices[0];
+    const remainingIndices = pendingIndices.slice(1);
+    const seg = current.segments[probeIdx];
+    if (!seg) return;
+
+    const isYoutube = current.source?.type === 'youtube';
+    setIsProcessing(true);
+    setEtaSeconds(null);
+    setPostAnalysisNote('正在進行單筆額度探測，成功後將自動繼續處理剩餘段落');
+
+    let working: LectureSession = {
+      ...current,
+      quotaPause: undefined,
+      error: undefined,
+    };
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (!isYoutube && !working.serverSessionId) {
+        const ensured = await ensureServerAudio(working);
+        if (!ensured) {
+          setIsProcessing(false);
+          setPostAnalysisNote(null);
+          return;
+        }
+        working = ensured;
+      }
+
+      working = {
+        ...working,
+        status: 'transcribing',
+        stageLabel: `正在探測第 ${probeIdx + 1} 段額度是否恢復…`,
+        segments: working.segments.map((s) =>
+          s.index === probeIdx ? { ...s, status: 'processing', error: undefined } : s,
+        ),
+      };
+      activeSegmentStartedAtRef.current = Date.now();
+      await persistAndSetSession(working);
+
+      try {
+        const res = await transcribeSegmentApi({
+          serverSessionId: working.serverSessionId,
+          source: isYoutube ? working.source : undefined,
+          segmentIndex: seg.index,
+          fetchStartSeconds: seg.fetchStartSeconds,
+          fetchEndSeconds: seg.fetchEndSeconds,
+          model: working.modelOverride,
+        });
+        activeSegmentStartedAtRef.current = null;
+
+        if (isYoutube) {
+          addYoutubeDailyUsageSeconds(Math.max(1, seg.endSeconds - seg.startSeconds));
+        }
+
+        const updatedSegments: SegmentTask[] = working.segments.map((s) =>
+          s.index === probeIdx
+            ? {
+                ...s,
+                status: 'done',
+                durationMs: res.durationMs,
+                modelUsed: res.modelUsed ?? working.modelOverride ?? s.modelUsed,
+                utterances: res.utterances,
+                error: undefined,
+              }
+            : s,
+        );
+
+        working = {
+          ...working,
+          segments: updatedSegments,
+          transcript: mergeSegmentTranscripts(updatedSegments),
+        };
+        await persistAndSetSession(working);
+
+        // 探測成功：接著自動跑完剩餘段落與分析
+        await runSegmentsAndAnalysis(working, remainingIndices);
+        return;
+      } catch (err) {
+        activeSegmentStartedAtRef.current = null;
+        if (
+          !isYoutube &&
+          attempt === 0 &&
+          err instanceof ApiClientError &&
+          err.plainError.code === 'SESSION_EXPIRED'
+        ) {
+          working = { ...working, serverSessionId: undefined };
+          continue;
+        }
+
+        const plain =
+          err instanceof ApiClientError
+            ? err.plainError
+            : mapErrorToPlainChinese({
+                message: (err as Error)?.message,
+                stage: '探測額度',
+                segmentRange: `第 ${probeIdx + 1} 段`,
+              });
+
+        if (isPausableQuotaCode(plain.code)) {
+          await pauseSessionForQuota(working, plain, 'transcribing', probeIdx);
+          return;
+        }
+
+        const updatedSegments: SegmentTask[] = working.segments.map((s) =>
+          s.index === probeIdx ? { ...s, status: 'failed', error: plain } : s,
+        );
+        await persistAndSetSession({
+          ...working,
+          segments: updatedSegments,
+          status: working.transcript.length > 0 ? 'partial_failed' : 'failed',
+          stageLabel: `第 ${probeIdx + 1} 段探測重試失敗`,
+          error: plain,
+        });
+        setIsProcessing(false);
+        setPostAnalysisNote(null);
+        return;
+      }
+    }
+  };
+
   // 按需單獨產生重點整理
   const handleGenerateSummary = async () => {
     if (!activeSession || !activeSession.transcript.length) return;
@@ -823,10 +1500,12 @@ export default function App() {
       const { summary } = await generateSummaryApi(
         activeSession.transcript,
         activeSession.title,
+        activeSession.modelOverride,
       );
       await persistAndSetSession({
         ...activeSession,
         summary,
+        quotaPause: undefined,
         analysisBasis: {
           ...activeSession.analysisBasis,
           summaryCompletedSegments: countCompletedSegments(activeSession.segments),
@@ -840,7 +1519,11 @@ export default function App() {
               message: (err as Error)?.message,
               stage: '產生重點整理',
             });
-      setSummaryError(plain);
+      if (isPausableQuotaCode(plain.code)) {
+        await pauseSessionForQuota(activeSession, plain, 'summarizing');
+      } else {
+        setSummaryError(plain);
+      }
     } finally {
       setIsGenSummary(false);
     }
@@ -863,9 +1546,11 @@ export default function App() {
         count,
         difficulty,
         wrongTopics,
+        model: activeSession.modelOverride,
       });
       await persistAndSetSession({
         ...activeSession,
+        quotaPause: undefined,
         quiz: {
           count,
           difficulty,
@@ -888,7 +1573,11 @@ export default function App() {
               message: (err as Error)?.message,
               stage: '產生模擬考題',
             });
-      setQuizError(plain);
+      if (isPausableQuotaCode(plain.code)) {
+        await pauseSessionForQuota(activeSession, plain, 'quizzing');
+      } else {
+        setQuizError(plain);
+      }
     } finally {
       setIsGenQuiz(false);
     }
@@ -936,9 +1625,11 @@ export default function App() {
         activeSession.transcript,
         activeSession.title,
         activeSession.summary ?? null,
+        activeSession.modelOverride,
       );
       await persistAndSetSession({
         ...activeSession,
+        quotaPause: undefined,
         criticalThinking,
         analysisBasis: {
           ...activeSession.analysisBasis,
@@ -953,7 +1644,11 @@ export default function App() {
               message: (err as Error)?.message,
               stage: '產生批判性思考',
             });
-      setCriticalError(plain);
+      if (isPausableQuotaCode(plain.code)) {
+        await pauseSessionForQuota(activeSession, plain, 'critical');
+      } else {
+        setCriticalError(plain);
+      }
     } finally {
       setIsGenCritical(false);
     }
@@ -1000,20 +1695,8 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
-      {/* 隱藏的真實 audio 元素（跨所有分頁共用） */}
-      <audio
-        ref={audioRef}
-        src={audioUrl || undefined}
-        onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-        onLoadedMetadata={(e) => {
-          const d = e.currentTarget.duration;
-          if (Number.isFinite(d) && d > 0) setAudioDuration(d);
-          e.currentTarget.playbackRate = playbackRate;
-        }}
-        onPlay={() => setIsPlaying(true)}
-        onPause={() => setIsPlaying(false)}
-        onEnded={() => setIsPlaying(false)}
-      />
+      {/* 隱藏的真實 audio 元素（跨所有分頁共用，事件委由 HtmlAudioController 接管） */}
+      <audio ref={audioRef} src={!isYoutubeSession ? audioUrl || undefined : undefined} />
 
       {/* 頂部導覽列（嚴守單行三區設計，手機版無溢位裁切） */}
       <header className="no-print border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
@@ -1024,21 +1707,11 @@ export default function App() {
             onClick={() => setView('home')}
             className="text-sm sm:text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0 cursor-pointer font-editorial"
           >
-            課堂錄音智析筆記
+            Class Recap
           </button>
 
           {/* Zone 2: Clean Nav & Reading Controls */}
           <nav className="flex items-center gap-3 sm:gap-6 text-xs sm:text-sm font-medium text-slate-600 dark:text-slate-300">
-            <button
-              type="button"
-              onClick={() => setView('home')}
-              className={`hidden sm:inline-block hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                view === 'home' ? 'text-sky-700 dark:text-sky-400 font-semibold' : ''
-              }`}
-            >
-              上傳與紀錄
-            </button>
-
             {activeSession && (
               <button
                 type="button"
@@ -1054,7 +1727,7 @@ export default function App() {
 
           {/* Zone 3: 1 Primary CTA */}
           <div className="shrink-0">
-            {view === 'workspace' && activeSession ? (
+            {view === 'workspace' && activeSession && (
               <button
                 type="button"
                 onClick={() => setShowExportModal(true)}
@@ -1062,15 +1735,6 @@ export default function App() {
               >
                 <FileDown className="w-3.5 h-3.5" />
                 匯出 PDF
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled={isProcessing}
-                onClick={handleLoadDemo}
-                className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-1.5 sm:py-2 rounded-lg text-xs font-medium bg-slate-900 hover:bg-slate-800 text-white dark:bg-slate-100 dark:hover:bg-white dark:text-slate-900 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                體驗範例課程
               </button>
             )}
           </div>
@@ -1088,12 +1752,18 @@ export default function App() {
             serverHealth={serverHealth}
             isProcessing={isProcessing}
             uploadError={uploadError}
+            testModeOnlyFirst5Min={testModeOnlyFirst5Min}
+            onToggleTestMode={setTestModeOnlyFirst5Min}
             onSelectFile={handleSelectFile}
-            onLoadDemo={handleLoadDemo}
+            onStartRemoteAudio={handleStartRemoteAudio}
+            onStartYoutube={handleStartYoutube}
             onOpenHistory={handleOpenHistory}
             onDeleteHistory={handleDeleteHistory}
             onRetryFailedSegments={handleRetryFailedSegments}
             onReattachAudio={handleReattachAudio}
+            onContinueAfterRecovery={handleContinueAfterRecovery}
+            onRetryProbeOnce={handleRetryProbeOnce}
+            onSwitchModel={handleSwitchModel}
           />
           {activeSession && activeSession.transcript.length > 0 && (
             <div className="max-w-5xl mx-auto px-4 sm:px-6 pb-10">
@@ -1109,22 +1779,55 @@ export default function App() {
         </main>
       ) : (
         <div className="no-print flex-1 flex flex-col">
-          {/* 固定於頁面上方的共用音檔播放器 */}
-          <AudioPlayerBar
-            audioRef={audioRef}
-            audioUrl={audioUrl}
-            title={activeSession.title}
-            currentTime={currentTime}
-            duration={audioDuration || activeSession.durationSeconds}
-            isPlaying={isPlaying}
-            playbackRate={playbackRate}
-            onTogglePlay={handleTogglePlay}
-            onSeek={handleSeekAndPlay}
-            onRateChange={handleRateChange}
-            onReattachAudio={handleReattachAudio}
-          />
+          {/* 固定於頁面上方的共用播放器（依來源類型切換 HTML Audio 或 YouTube IFrame） */}
+          {isYoutubeSession && activeSession.source?.videoId ? (
+            <YouTubePlayerBar
+              videoId={activeSession.source.videoId}
+              title={activeSession.title}
+              canonicalUrl={activeSession.source.url}
+              currentTime={currentTime}
+              duration={audioDuration || activeSession.durationSeconds}
+              isPlaying={isPlaying}
+              playbackRate={playbackRate}
+              embedDisabled={activeSession.source.embedDisabled}
+              onControllerReady={handleYoutubeControllerReady}
+              onPlayStateChange={setIsPlaying}
+              onDurationChange={setAudioDuration}
+              onRateChangeState={setPlaybackRate}
+              onEmbedDisabled={handleYoutubeEmbedDisabled}
+              onTogglePlay={handleTogglePlay}
+              onSeek={handleSeekAndPlay}
+              onRateChange={handleRateChange}
+            />
+          ) : (
+            <AudioPlayerBar
+              audioRef={audioRef}
+              audioUrl={audioUrl}
+              title={activeSession.title}
+              source={activeSession.source}
+              currentTime={currentTime}
+              duration={audioDuration || activeSession.durationSeconds}
+              isPlaying={isPlaying}
+              playbackRate={playbackRate}
+              onTogglePlay={handleTogglePlay}
+              onSeek={handleSeekAndPlay}
+              onRateChange={handleRateChange}
+              onReattachAudio={handleReattachAudio}
+            />
+          )}
 
           <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 space-y-6 text-base">
+            {/* 若本課程因額度用完而暫停（含重整頁面或隔天回來載入歷史紀錄），在工作區最上方顯示暫停卡片 */}
+            {(activeSession.quotaPause || activeSession.status === 'paused_quota') && !isProcessing && (
+              <QuotaPauseCard
+                session={activeSession}
+                isProcessing={isProcessing}
+                onContinueAfterRecovery={handleContinueAfterRecovery}
+                onRetryProbeOnce={handleRetryProbeOnce}
+                onSwitchModel={handleSwitchModel}
+              />
+            )}
+
             {/* 工作區上方：四個分頁導覽與返回 */}
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-4">
               <div className="grid grid-cols-2 sm:flex sm:items-center gap-2" role="tablist" aria-label="課程分析分頁">
@@ -1211,6 +1914,13 @@ export default function App() {
                 utterances={activeSession.transcript}
                 currentTime={currentTime}
                 onSeekAndPlay={handleSeekAndPlay}
+                sessionMeta={{
+                  title: activeSession.title,
+                  durationSeconds: activeSession.durationSeconds,
+                  source: activeSession.source,
+                }}
+                externalVideoId={externalWatchVideoId}
+                segments={activeSession.segments}
               />
             )}
 
@@ -1223,6 +1933,7 @@ export default function App() {
                 onGenerate={handleGenerateSummary}
                 onSeekAndPlay={handleSeekAndPlay}
                 onExportPdf={() => triggerPdfExport('summary')}
+                externalVideoId={externalWatchVideoId}
               />
             )}
 
@@ -1236,6 +1947,7 @@ export default function App() {
                 onSaveAttempt={handleSaveQuizAttempt}
                 onGradeSubjective={handleGradeSubjective}
                 onSeekAndPlay={handleSeekAndPlay}
+                externalVideoId={externalWatchVideoId}
               />
             )}
 
@@ -1247,6 +1959,7 @@ export default function App() {
                 onGenerate={handleGenerateCritical}
                 onSeekAndPlay={handleSeekAndPlay}
                 onAskSocraticFeedback={handleAskSocraticFeedback}
+                externalVideoId={externalWatchVideoId}
               />
             )}
           </main>

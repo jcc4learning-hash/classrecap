@@ -1,8 +1,13 @@
 import type {
   LectureSession,
+  LectureSource,
   PlainErrorDetail,
+  PlainErrorQuotaInfo,
+  QuotaErrorKind,
+  QuotaPauseInfo,
   QuizAttempt,
   QuizQuestion,
+  ResolvedEpisode,
   SegmentTask,
   SummaryData,
   TopicGroup,
@@ -724,6 +729,594 @@ export function gradeObjectiveQuestion(
   );
 }
 
+export interface QuotaClassification {
+  kind: QuotaErrorKind;
+  retryAfterSeconds?: number;
+  quotaId?: string;
+  rawHint: string;
+}
+
+export function quotaKindToErrorCode(kind: QuotaErrorKind): string {
+  switch (kind) {
+    case 'per_minute':
+      return 'QUOTA_PER_MINUTE';
+    case 'per_day':
+      return 'QUOTA_PER_DAY';
+    case 'spend_cap':
+      return 'QUOTA_SPEND_CAP';
+    default:
+      return 'QUOTA_UNKNOWN';
+  }
+}
+
+export function isPausableQuotaCode(code?: string): boolean {
+  return code === 'QUOTA_PER_DAY' || code === 'QUOTA_SPEND_CAP';
+}
+
+export function parseRetryDelaySeconds(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return Math.ceil(raw);
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    const minSecMatch = trimmed.match(/^(?:(\d+)m)?\s*(\d+(?:\.\d+)?)s$/i);
+    if (minSecMatch) {
+      const mins = minSecMatch[1] ? Number(minSecMatch[1]) : 0;
+      const secs = Number(minSecMatch[2]);
+      const total = mins * 60 + secs;
+      return Number.isFinite(total) && total > 0 ? Math.ceil(total) : undefined;
+    }
+    const plainNum = Number(trimmed);
+    if (Number.isFinite(plainNum) && plainNum > 0) {
+      return Math.ceil(plainNum);
+    }
+  }
+  if (raw && typeof raw === 'object') {
+    const obj = raw as { seconds?: unknown; nanos?: unknown };
+    const secs = Number(obj.seconds ?? 0);
+    const nanos = Number(obj.nanos ?? 0);
+    if (Number.isFinite(secs) && secs >= 0) {
+      const total = secs + (Number.isFinite(nanos) ? nanos / 1e9 : 0);
+      return total > 0 ? Math.ceil(total) : undefined;
+    }
+  }
+  return undefined;
+}
+
+function tryExtractEmbeddedJson(msg: string): Record<string, unknown> | null {
+  const firstBrace = msg.indexOf('{');
+  const lastBrace = msg.lastIndexOf('}');
+  if (firstBrace < 0 || lastBrace <= firstBrace) return null;
+  try {
+    const parsed = JSON.parse(msg.slice(firstBrace, lastBrace + 1));
+    if (parsed && typeof parsed === 'object') {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // ignore malformed json fragments
+  }
+  return null;
+}
+
+export interface ExtractedQuotaClues {
+  statusNumber?: number;
+  statusString?: string;
+  explicitCode?: string;
+  message: string;
+  details: unknown[];
+  quotaIds: string[];
+  retryAfterSeconds?: number;
+  combinedText: string;
+  rawStructure: {
+    status?: number | string;
+    code?: number | string;
+    message: string;
+    details: unknown[];
+    quotaIds: string[];
+    retryAfterSeconds?: number;
+  };
+}
+
+export function extractQuotaClues(err: unknown): ExtractedQuotaClues {
+  const obj = (err && typeof err === 'object' ? err : {}) as Record<string, unknown>;
+  const nestedError =
+    obj.error && typeof obj.error === 'object' ? (obj.error as Record<string, unknown>) : undefined;
+  const responseData =
+    obj.response && typeof obj.response === 'object'
+      ? ((obj.response as Record<string, unknown>).data as Record<string, unknown> | undefined)
+      : undefined;
+  const responseError =
+    responseData?.error && typeof responseData.error === 'object'
+      ? (responseData.error as Record<string, unknown>)
+      : responseData;
+
+  const baseMessage = String(
+    obj.message || nestedError?.message || responseError?.message || (typeof err === 'string' ? err : ''),
+  );
+  const embedded = baseMessage ? tryExtractEmbeddedJson(baseMessage) : null;
+  const embeddedError =
+    embedded?.error && typeof embedded.error === 'object'
+      ? (embedded.error as Record<string, unknown>)
+      : embedded;
+
+  const candidates = [obj, nestedError, responseError, embeddedError].filter(
+    (c): c is Record<string, unknown> => Boolean(c),
+  );
+
+  let statusNumber: number | undefined;
+  let statusString: string | undefined;
+  let explicitCode: string | undefined;
+  const messages: string[] = [];
+  const details: unknown[] = [];
+
+  for (const c of candidates) {
+    if (typeof c.status === 'number' && !statusNumber) statusNumber = c.status;
+    if (typeof c.code === 'number' && !statusNumber) statusNumber = c.code;
+    if (typeof c.status === 'string' && !statusString) statusString = c.status;
+    if (typeof c.code === 'string' && !explicitCode) explicitCode = c.code;
+    if (typeof c.message === 'string' && c.message.trim()) messages.push(c.message.trim());
+    if (Array.isArray(c.details)) details.push(...c.details);
+  }
+
+  const quotaIds: string[] = [];
+  const detailTextParts: string[] = [];
+  let retryAfterSeconds: number | undefined;
+
+  for (const c of candidates) {
+    if (c.retryAfterSeconds !== undefined && retryAfterSeconds === undefined) {
+      retryAfterSeconds = parseRetryDelaySeconds(c.retryAfterSeconds);
+    }
+    if (c.retryDelay !== undefined && retryAfterSeconds === undefined) {
+      retryAfterSeconds = parseRetryDelaySeconds(c.retryDelay);
+    }
+    if (c.quotaId && typeof c.quotaId === 'string') {
+      quotaIds.push(c.quotaId);
+    }
+    if (Array.isArray(c.violations)) {
+      for (const v of c.violations) {
+        if (v && typeof v === 'object') {
+          const vo = v as Record<string, unknown>;
+          if (typeof vo.quotaId === 'string') quotaIds.push(vo.quotaId);
+          if (typeof vo.quotaMetric === 'string') detailTextParts.push(vo.quotaMetric);
+          if (typeof vo.description === 'string') detailTextParts.push(vo.description);
+        }
+      }
+    }
+  }
+
+  for (const d of details) {
+    if (!d || typeof d !== 'object') continue;
+    const dObj = d as Record<string, unknown>;
+    const typeStr = String(dObj['@type'] || dObj.type || '');
+    if (typeStr) detailTextParts.push(typeStr);
+
+    if (dObj.retryDelay !== undefined && retryAfterSeconds === undefined) {
+      retryAfterSeconds = parseRetryDelaySeconds(dObj.retryDelay);
+    }
+    if (typeof dObj.reason === 'string') detailTextParts.push(dObj.reason);
+    if (typeof dObj.domain === 'string') detailTextParts.push(dObj.domain);
+    if (typeof dObj.quotaId === 'string') quotaIds.push(dObj.quotaId);
+
+    if (Array.isArray(dObj.violations)) {
+      for (const v of dObj.violations) {
+        if (!v || typeof v !== 'object') continue;
+        const vo = v as Record<string, unknown>;
+        if (typeof vo.quotaId === 'string') quotaIds.push(vo.quotaId);
+        if (typeof vo.quotaMetric === 'string') detailTextParts.push(vo.quotaMetric);
+        if (typeof vo.description === 'string') detailTextParts.push(vo.description);
+        if (typeof vo.subject === 'string') detailTextParts.push(vo.subject);
+      }
+    }
+  }
+
+  const dedupQuotaIds = Array.from(new Set(quotaIds.filter(Boolean)));
+  const message = messages[0] || baseMessage || '';
+  const combinedText = [
+    statusString || '',
+    explicitCode || '',
+    ...messages,
+    ...dedupQuotaIds,
+    ...detailTextParts,
+  ]
+    .filter(Boolean)
+    .join(' | ');
+
+  return {
+    statusNumber,
+    statusString,
+    explicitCode,
+    message,
+    details,
+    quotaIds: dedupQuotaIds,
+    retryAfterSeconds,
+    combinedText,
+    rawStructure: {
+      status: statusNumber ?? statusString,
+      code: explicitCode,
+      message,
+      details,
+      quotaIds: dedupQuotaIds,
+      retryAfterSeconds,
+    },
+  };
+}
+
+/**
+ * 將 Gemini API 429 / RESOURCE_EXHAUSTED 錯誤物件進行多線索分類：
+ * - spend_cap：付費方案花費上限已達
+ * - per_day：每日請求／額度（RPD）用完
+ * - per_minute：每分鐘請求或 token（RPM／TPM）達上限，或 RetryInfo.retryDelay < 120s
+ * - unknown_quota：確定是 429 或 RESOURCE_EXHAUSTED 但無法判斷類型
+ * 非額度相關錯誤回傳 null。
+ */
+export function classifyQuotaError(err: unknown): QuotaClassification | null {
+  const clues = extractQuotaClues(err);
+  const lower = clues.combinedText.toLowerCase();
+  const codeUpper = (clues.explicitCode || '').toUpperCase();
+  const statusUpper = (clues.statusString || '').toUpperCase();
+
+  const looksLikeQuota =
+    clues.statusNumber === 429 ||
+    statusUpper === 'RESOURCE_EXHAUSTED' ||
+    codeUpper.startsWith('QUOTA_') ||
+    codeUpper === 'RATE_LIMIT_429' ||
+    lower.includes('429') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('quota') ||
+    lower.includes('rate limit') ||
+    lower.includes('ratelimit') ||
+    lower.includes('spend cap') ||
+    lower.includes('spending cap') ||
+    lower.includes('budget cap');
+
+  if (!looksLikeQuota) {
+    return null;
+  }
+
+  const quotaId = clues.quotaIds[0];
+  const quotaTarget = [quotaId || '', clues.combinedText].join(' | ');
+  const rawHintParts = [
+    clues.statusNumber ? `status=${clues.statusNumber}` : '',
+    clues.statusString ? `statusText=${clues.statusString}` : '',
+    quotaId ? `quotaId=${quotaId}` : '',
+    clues.retryAfterSeconds !== undefined ? `retryDelay=${clues.retryAfterSeconds}s` : '',
+    clues.message ? `message=${clues.message}` : '',
+  ].filter(Boolean);
+  const rawHint = rawHintParts.join(' ; ').slice(0, 1500);
+
+  if (
+    codeUpper === 'QUOTA_SPEND_CAP' ||
+    /\b(spend|spending|billing|budget|cap|capped)\b/i.test(quotaTarget) ||
+    /spend_cap|billing_cap|budget_cap/i.test(quotaTarget)
+  ) {
+    return {
+      kind: 'spend_cap',
+      retryAfterSeconds: clues.retryAfterSeconds,
+      quotaId,
+      rawHint,
+    };
+  }
+
+  if (
+    codeUpper === 'QUOTA_PER_DAY' ||
+    /perday|per_day|per\s+day|daily|\brpd\b/i.test(quotaTarget)
+  ) {
+    return {
+      kind: 'per_day',
+      retryAfterSeconds: clues.retryAfterSeconds,
+      quotaId,
+      rawHint,
+    };
+  }
+
+  if (
+    codeUpper === 'QUOTA_PER_MINUTE' ||
+    /perminute|per_minute|per\s+minute|\brpm\b|\btpm\b/i.test(quotaTarget) ||
+    (typeof clues.retryAfterSeconds === 'number' &&
+      clues.retryAfterSeconds > 0 &&
+      clues.retryAfterSeconds < 120)
+  ) {
+    return {
+      kind: 'per_minute',
+      retryAfterSeconds: clues.retryAfterSeconds,
+      quotaId,
+      rawHint,
+    };
+  }
+
+  return {
+    kind: 'unknown_quota',
+    retryAfterSeconds: clues.retryAfterSeconds,
+    quotaId,
+    rawHint,
+  };
+}
+
+function getZonedDateTimeParts(timeZone: string, ms: number): {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+} {
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  });
+  const parts = formatter.formatToParts(new Date(ms));
+  const lookup = (type: string): number => {
+    const val = parts.find((p) => p.type === type)?.value;
+    return Number.parseInt(val || '0', 10);
+  };
+  return {
+    year: lookup('year'),
+    month: lookup('month'),
+    day: lookup('day'),
+    hour: lookup('hour'),
+    minute: lookup('minute'),
+    second: lookup('second'),
+  };
+}
+
+function getTimeZoneOffsetMs(timeZone: string, utcMs: number): number {
+  const p = getZonedDateTimeParts(timeZone, utcMs);
+  const asUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+  return asUtc - utcMs;
+}
+
+/**
+ * 使用 Intl.DateTimeFormat（timeZone: 'America/Los_Angeles'）精確計算「下一個太平洋時間午夜 00:00:00」的 UTC 毫秒時間戳。
+ * 自動處理美國夏令時間（PDT -> 台灣 15:00）與冬令時間（PST -> 台灣 16:00），絕不寫死固定時差。
+ */
+export function getNextPacificMidnightMs(nowMs = Date.now()): number {
+  const laNow = getZonedDateTimeParts('America/Los_Angeles', nowMs);
+  // 以 UTC 日曆進位計算洛杉磯的「明天 00:00:00」本地壁鐘時間
+  const targetWallClockAsUtc = Date.UTC(laNow.year, laNow.month - 1, laNow.day + 1, 0, 0, 0);
+
+  // 迭代反推該本地壁鐘時間在 America/Los_Angeles 對應的真實 UTC 時間戳
+  let guessUtc = targetWallClockAsUtc + 8 * 3600 * 1000;
+  for (let i = 0; i < 3; i++) {
+    const offset = getTimeZoneOffsetMs('America/Los_Angeles', guessUtc);
+    guessUtc = targetWallClockAsUtc - offset;
+  }
+  return guessUtc;
+}
+
+export function formatTaiwanDateTimeZh(ms: number): string {
+  const p = getZonedDateTimeParts('Asia/Taipei', ms);
+  return `${p.year}/${String(p.month).padStart(2, '0')}/${String(p.day).padStart(2, '0')} ${String(p.hour).padStart(2, '0')}:${String(p.minute).padStart(2, '0')}`;
+}
+
+export function formatCountdownZh(remainingMs: number): string {
+  const totalSec = Math.max(0, Math.ceil(remainingMs / 1000));
+  const hours = Math.floor(totalSec / 3600);
+  const minutes = Math.floor((totalSec % 3600) / 60);
+  const seconds = totalSec % 60;
+  if (hours > 0) {
+    return `${hours} 小時 ${String(minutes).padStart(2, '0')} 分 ${String(seconds).padStart(2, '0')} 秒`;
+  }
+  if (minutes > 0) {
+    return `${minutes} 分 ${String(seconds).padStart(2, '0')} 秒`;
+  }
+  return `${seconds} 秒`;
+}
+
+export function buildQuotaPauseInfo(
+  plainError: PlainErrorDetail,
+  pausedStage: QuotaPauseInfo['pausedStage'] = 'transcribing',
+  nowMs = Date.now(),
+): QuotaPauseInfo {
+  const kind: QuotaErrorKind =
+    plainError.quota?.kind ||
+    (plainError.code === 'QUOTA_SPEND_CAP' ? 'spend_cap' : 'per_day');
+  const resumeAtMs =
+    kind === 'per_day'
+      ? plainError.quota?.resumeAtMs ?? getNextPacificMidnightMs(nowMs)
+      : undefined;
+
+  const reason =
+    kind === 'spend_cap'
+      ? '付費方案的花費上限已達，已暫停處理'
+      : '今日免費額度已用完，已暫停處理';
+
+  return {
+    kind,
+    since: nowMs,
+    resumeAtMs,
+    reason,
+    pausedStage,
+    error: plainError,
+  };
+}
+
+export function applyQuotaPauseToSegments(
+  segments: SegmentTask[],
+  failedSegmentIndex: number,
+): SegmentTask[] {
+  return segments.map((s) => {
+    if (s.status === 'done') return s;
+    if (s.index >= failedSegmentIndex || s.status === 'processing') {
+      return {
+        ...s,
+        status: 'pending',
+        error: undefined,
+      };
+    }
+    return s;
+  });
+}
+
+export function evaluateQuotaPauseState(
+  quotaPause: QuotaPauseInfo | undefined,
+  nowMs = Date.now(),
+): {
+  isPaused: boolean;
+  canResumeWithoutWarning: boolean;
+  isRecoveryTimeReached: boolean;
+  remainingMs: number;
+  resumeTimeText: string | null;
+} {
+  if (!quotaPause) {
+    return {
+      isPaused: false,
+      canResumeWithoutWarning: true,
+      isRecoveryTimeReached: false,
+      remainingMs: 0,
+      resumeTimeText: null,
+    };
+  }
+  if (typeof quotaPause.resumeAtMs !== 'number') {
+    return {
+      isPaused: true,
+      canResumeWithoutWarning: true,
+      isRecoveryTimeReached: false,
+      remainingMs: 0,
+      resumeTimeText: null,
+    };
+  }
+  const remainingMs = Math.max(0, quotaPause.resumeAtMs - nowMs);
+  const isRecoveryTimeReached = nowMs >= quotaPause.resumeAtMs;
+  return {
+    isPaused: true,
+    canResumeWithoutWarning: isRecoveryTimeReached,
+    isRecoveryTimeReached,
+    remainingMs,
+    resumeTimeText: formatTaiwanDateTimeZh(quotaPause.resumeAtMs),
+  };
+}
+
+export function shouldWarnBeforeQuotaResume(
+  session:
+    | Pick<LectureSession, 'quotaPause' | 'lastPerDayQuotaPause'>
+    | null
+    | undefined,
+  nowMs = Date.now(),
+): { shouldWarn: boolean; resumeAtMs?: number; message?: string } {
+  if (!session) return { shouldWarn: false };
+
+  const activePause =
+    session.quotaPause?.kind === 'per_day' ? session.quotaPause : undefined;
+  const candidate = activePause || session.lastPerDayQuotaPause;
+
+  if (!candidate) return { shouldWarn: false };
+  const within24h = nowMs - candidate.since < 24 * 60 * 60 * 1000;
+  const resumeAtMs = candidate.resumeAtMs;
+  if (within24h && typeof resumeAtMs === 'number' && nowMs < resumeAtMs) {
+    return {
+      shouldWarn: true,
+      resumeAtMs,
+      message: '今天的額度可能已用完，現在開始很可能會立刻暫停',
+    };
+  }
+  return { shouldWarn: false };
+}
+
+export interface ExecuteSegmentQueueCallbacks {
+  onSegmentProcessing?: (segmentIndex: number, segments: SegmentTask[]) => Promise<void> | void;
+  transcribeSegment: (seg: SegmentTask) => Promise<{
+    utterances: TranscriptUtterance[];
+    durationMs: number;
+    modelUsed?: string;
+  }>;
+  onSegmentDone?: (
+    segmentIndex: number,
+    segments: SegmentTask[],
+    transcript: TranscriptUtterance[],
+  ) => Promise<void> | void;
+  onSegmentFailed?: (
+    segmentIndex: number,
+    segments: SegmentTask[],
+    error: PlainErrorDetail,
+  ) => Promise<void> | void;
+}
+
+export interface ExecuteSegmentQueueResult {
+  segments: SegmentTask[];
+  transcript: TranscriptUtterance[];
+  pausedQuota?: {
+    kind: QuotaErrorKind;
+    error: PlainErrorDetail;
+    failedSegmentIndex: number;
+  };
+}
+
+/**
+ * 純粹且可單元測試的分段轉錄佇列執行器：
+ * 遇到 QUOTA_PER_DAY 或 QUOTA_SPEND_CAP 時立刻停止後續片段，將本段與後續尚未處理片段標為 pending，完整保留已完成片段與逐字稿。
+ */
+export async function executeSegmentQueue(
+  initialSegments: SegmentTask[],
+  targetIndices: number[],
+  callbacks: ExecuteSegmentQueueCallbacks,
+  toPlainError: (err: unknown, segmentIndex: number) => PlainErrorDetail = (err, idx) =>
+    mapErrorToPlainChinese({
+      message: (err as Error)?.message,
+      stage: '轉錄',
+      segmentRange: `第 ${idx + 1} 段`,
+    }),
+): Promise<ExecuteSegmentQueueResult> {
+  let workingSegments = initialSegments.map((s) => ({ ...s }));
+
+  for (const idx of targetIndices) {
+    const seg = workingSegments.find((s) => s.index === idx);
+    if (!seg) continue;
+
+    workingSegments = workingSegments.map((s) =>
+      s.index === idx ? { ...s, status: 'processing', error: undefined } : s,
+    );
+    await callbacks.onSegmentProcessing?.(idx, workingSegments);
+
+    try {
+      const res = await callbacks.transcribeSegment(seg);
+      workingSegments = workingSegments.map((s) =>
+        s.index === idx
+          ? {
+              ...s,
+              status: 'done',
+              durationMs: res.durationMs,
+              modelUsed: res.modelUsed ?? s.modelUsed,
+              utterances: res.utterances,
+              error: undefined,
+            }
+          : s,
+      );
+      const merged = mergeSegmentTranscripts(workingSegments);
+      await callbacks.onSegmentDone?.(idx, workingSegments, merged);
+    } catch (err) {
+      const plain = toPlainError(err, idx);
+      if (isPausableQuotaCode(plain.code)) {
+        workingSegments = applyQuotaPauseToSegments(workingSegments, idx);
+        return {
+          segments: workingSegments,
+          transcript: mergeSegmentTranscripts(workingSegments),
+          pausedQuota: {
+            kind: plain.quota?.kind || (plain.code === 'QUOTA_SPEND_CAP' ? 'spend_cap' : 'per_day'),
+            error: plain,
+            failedSegmentIndex: idx,
+          },
+        };
+      }
+
+      workingSegments = workingSegments.map((s) =>
+        s.index === idx ? { ...s, status: 'failed', error: plain } : s,
+      );
+      await callbacks.onSegmentFailed?.(idx, workingSegments, plain);
+    }
+  }
+
+  return {
+    segments: workingSegments,
+    transcript: mergeSegmentTranscripts(workingSegments),
+  };
+}
+
 /**
  * 將系統與 API 錯誤轉為一般人看得懂的三段式繁體中文白話說明
  */
@@ -731,16 +1324,20 @@ export function mapErrorToPlainChinese(input: {
   code?: string;
   status?: number;
   message?: string;
+  details?: unknown;
+  quotaClassification?: QuotaClassification | null;
   stage?: string;
   segmentRange?: string;
   fileNameHint?: string;
+  nowMs?: number;
 }): PlainErrorDetail {
+  const nowMs = input.nowMs ?? Date.now();
   const code = (input.code || (input.status ? `HTTP_${input.status}` : 'UNKNOWN_ERROR')).toUpperCase();
   const msg = input.message || '';
   const lower = msg.toLowerCase();
   const stageText = input.stage || '處理課堂錄音';
   const rangePrefix = input.segmentRange ? `${input.segmentRange} ` : '';
-  const timestamp = new Date().toLocaleString('zh-TW', { hour12: false });
+  const timestamp = new Date(nowMs).toLocaleString('zh-TW', { hour12: false });
 
   if (code === 'SESSION_EXPIRED') {
     return {
@@ -748,6 +1345,169 @@ export function mapErrorToPlainChinese(input: {
       possibleCause: '伺服器在重新啟動或暫存超過保留時間後，已清除記憶體中的音檔與工作紀錄。',
       suggestedAction: '系統會自動嘗試從瀏覽器暫存重新上傳原音檔並接續處理；若仍無法繼續，請重新掛載或選擇原先同一個音檔。',
       code: 'SESSION_EXPIRED',
+      timestamp,
+      segmentRange: input.segmentRange,
+      rawMessage: msg,
+    };
+  }
+
+  if (code === 'INVALID_URL') {
+    return {
+      whatHappened: '輸入的網址格式不正確或通訊協定不支援',
+      possibleCause: '網址可能少貼了開頭的 https://、包含多餘空白，或使用了非公開網頁的協定（例如 file://）。',
+      suggestedAction: '請確認貼上的是完整的 http:// 或 https:// 公開網址後，再按一次「解析連結」。',
+      code: 'INVALID_URL',
+      timestamp,
+      segmentRange: input.segmentRange,
+      rawMessage: msg,
+    };
+  }
+
+  if (code === 'BLOCKED_PRIVATE_IP') {
+    return {
+      whatHappened: '基於連線安全保護，系統已擋下這個位址',
+      possibleCause: '這個網址（或重新導向後的目的地）指向本機、內部網路或保留位址，不允許伺服器代為存取。',
+      suggestedAction: '請改貼公開網際網路上的 Podcast RSS、Apple Podcasts 連結或公開音檔網址。',
+      code: 'BLOCKED_PRIVATE_IP',
+      timestamp,
+      segmentRange: input.segmentRange,
+      rawMessage: msg,
+    };
+  }
+
+  if (code === 'AUTH_REQUIRED') {
+    return {
+      whatHappened: '這個連結需要登入或沒有公開存取權限',
+      possibleCause: '遠端伺服器回傳 HTTP 401／403，代表內容可能屬於付費訂閱、私有分享連結或設有防爬蟲保護。',
+      suggestedAction: '請改用公開可讀取的 RSS 連結或直接音檔網址；若是您有權限取得音檔的課程，請先下載到電腦後改用「上傳檔案」。',
+      code: 'AUTH_REQUIRED',
+      timestamp,
+      segmentRange: input.segmentRange,
+      rawMessage: msg,
+    };
+  }
+
+  if (code === 'REMOTE_FILE_TOO_LARGE') {
+    return {
+      whatHappened: '遠端音檔大小超過單檔上限（1 GB）',
+      possibleCause: '這個音檔體積過大，超過伺服器目前設定的 1 GB 安全下載上限。',
+      suggestedAction: '建議先將音檔下載至本機並壓縮轉存為標準 mp3 格式，再改用「上傳檔案」處理。',
+      code: 'REMOTE_FILE_TOO_LARGE',
+      timestamp,
+      segmentRange: input.segmentRange,
+      rawMessage: msg,
+    };
+  }
+
+  if (code === 'DOWNLOAD_STALLED' || code === 'DOWNLOAD_INTERRUPTED') {
+    return {
+      whatHappened: '遠端音檔下載中斷，未能完整取得檔案',
+      possibleCause:
+        code === 'DOWNLOAD_STALLED'
+          ? '遠端伺服器超過 60 秒沒有傳送任何新資料，或總下載時間超過 20 分鐘上限。'
+          : '來源網站連線不穩、中途斷線，或遠端伺服器提早關閉傳輸連線。',
+      suggestedAction: '請稍候再重新按一次「開始分析」；若來源持續不穩，也可先用瀏覽器下載至電腦再改用「上傳檔案」。',
+      code,
+      timestamp,
+      segmentRange: input.segmentRange,
+      rawMessage: msg,
+    };
+  }
+
+  if (code === 'RSS_PARSE_ERROR') {
+    return {
+      whatHappened: '無法看懂這個網址回傳的 RSS 格式內容',
+      possibleCause: '這個網址回傳的可能是普通網頁（HTML）、需要登入的頁面，或格式不完整的 XML 文件。',
+      suggestedAction: '請確認複製的是 Podcast 的專屬 RSS Feed 網址（而非一般介紹網頁），或直接貼上 .mp3／.m4a 音檔網址。',
+      code: 'RSS_PARSE_ERROR',
+      timestamp,
+      segmentRange: input.segmentRange,
+      rawMessage: msg,
+    };
+  }
+
+  if (code === 'NO_AUDIO_ENCLOSURE') {
+    return {
+      whatHappened: '這個 RSS 清單裡找不到可下載的音訊附件',
+      possibleCause: '這個 RSS 來源可能是純文字部落格訂閱，或單集項目中缺少音檔附件標籤（<enclosure>）。',
+      suggestedAction: '請確認貼上的是 Podcast 音訊專用的 RSS 連結，或改用單集的直接音檔網址。',
+      code: 'NO_AUDIO_ENCLOSURE',
+      timestamp,
+      segmentRange: input.segmentRange,
+      rawMessage: msg,
+    };
+  }
+
+  if (code === 'NOT_AUDIO_FILE') {
+    return {
+      whatHappened: '下載的內容不是有效的音訊或影片檔案',
+      possibleCause: '該網址可能實際導向網頁、文字檔或受 DRM 保護／已損壞的檔案，無法通過音訊串流驗證。',
+      suggestedAction: '請確認網址是否指向真實的音訊檔案（如 .mp3、.m4a），或改用其他公開單集來源。',
+      code: 'NOT_AUDIO_FILE',
+      timestamp,
+      segmentRange: input.segmentRange,
+      rawMessage: msg,
+    };
+  }
+
+  if (code === 'UNREACHABLE_URL') {
+    return {
+      whatHappened: '無法連線到這個網址或找不到對應的資源',
+      possibleCause: '網址拼寫有誤、該網站目前暫時離線、DNS 無法解析，或檔案已被原網站移除。',
+      suggestedAction: '請先在瀏覽器分頁確認該網址可正常開啟與播放，檢查無誤後再試一次。',
+      code: 'UNREACHABLE_URL',
+      timestamp,
+      segmentRange: input.segmentRange,
+      rawMessage: msg,
+    };
+  }
+
+  if (code === 'UNSUPPORTED_SOURCE_PLATFORM') {
+    return {
+      whatHappened: msg || '這個網站或平台目前不支援直接解析',
+      possibleCause: '該平台採用版權保護、登入牆或尚未開放於此版本支援。',
+      suggestedAction: '若有公開的 Podcast RSS 連結或直接音檔網址，請改貼那些連結；或下載音檔後使用「上傳檔案」。',
+      code: 'UNSUPPORTED_SOURCE_PLATFORM',
+      timestamp,
+      segmentRange: input.segmentRange,
+      rawMessage: msg,
+    };
+  }
+
+  if (code === 'YOUTUBE_UNAVAILABLE') {
+    return {
+      whatHappened: 'Gemini 無法讀取這支影片，目前只支援公開影片',
+      possibleCause:
+        '這支 YouTube 影片可能為私人、不公開、已刪除、設有年齡限制，或是尚未結束的直播／首播。',
+      suggestedAction:
+        '建議改用其他公開影片來源，或自行取得有權使用的音檔後改用「上傳檔案」。',
+      code: 'YOUTUBE_UNAVAILABLE',
+      timestamp,
+      segmentRange: input.segmentRange,
+      rawMessage: msg,
+    };
+  }
+
+  if (code === 'YOUTUBE_RESTRICTED') {
+    return {
+      whatHappened: '這支 YouTube 影片因地區或版權限制無法讀取',
+      possibleCause:
+        '影片擁有者設定了國家／地區播放封鎖、版權方限制，或禁止雲端服務直接分析這支影片。',
+      suggestedAction:
+        '請改用未受地區與版權限制的公開連結，或改以「上傳檔案」處理已取得授權的音檔。',
+      code: 'YOUTUBE_RESTRICTED',
+      timestamp,
+      segmentRange: input.segmentRange,
+      rawMessage: msg,
+    };
+  }
+
+  if (code === 'YOUTUBE_PLAYLIST_NOT_SUPPORTED') {
+    return {
+      whatHappened: '請貼單一影片連結',
+      possibleCause: '您貼上的可能是 YouTube 播放清單或頻道首頁網址，系統一次只能分析單一支影片。',
+      suggestedAction: '請點進要分析的單支影片後，複製網址列上的單一影片連結再貼上。',
+      code: 'YOUTUBE_PLAYLIST_NOT_SUPPORTED',
       timestamp,
       segmentRange: input.segmentRange,
       rawMessage: msg,
@@ -766,15 +1526,106 @@ export function mapErrorToPlainChinese(input: {
     };
   }
 
-  if (input.status === 429 || lower.includes('429') || lower.includes('resource_exhausted') || lower.includes('quota')) {
+  if (
+    code === 'QUOTA_PER_MINUTE' ||
+    code === 'QUOTA_PER_DAY' ||
+    code === 'QUOTA_SPEND_CAP' ||
+    code === 'QUOTA_UNKNOWN' ||
+    input.status === 429 ||
+    lower.includes('429') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('quota')
+  ) {
+    const classified =
+      input.quotaClassification ||
+      classifyQuotaError({
+        status: input.status,
+        code: input.code,
+        message: msg,
+        details: input.details,
+      }) || {
+        kind: 'unknown_quota' as QuotaErrorKind,
+        rawHint: msg,
+      };
+
+    const quotaCode = quotaKindToErrorCode(classified.kind);
+    const preservedRaw = msg || classified.rawHint;
+
+    if (classified.kind === 'per_minute') {
+      const waitText = classified.retryAfterSeconds
+        ? `約 ${classified.retryAfterSeconds} 秒`
+        : '片刻';
+      return {
+        whatHappened: `${rangePrefix}${stageText}時，短時間請求次數或資料量太多（每分鐘額度已達上限）`,
+        possibleCause: '同一分鐘內送出了過多請求或 token 量（RPM／TPM）超過限制。',
+        suggestedAction: `系統會自動等待${waitText}後重試，不需要你處理；若數次重試後仍失敗，請稍等 1 分鐘再點重試。`,
+        code: 'QUOTA_PER_MINUTE',
+        timestamp,
+        segmentRange: input.segmentRange,
+        rawMessage: preservedRaw,
+        quota: {
+          kind: 'per_minute',
+          retryAfterSeconds: classified.retryAfterSeconds,
+          quotaId: classified.quotaId,
+        },
+      };
+    }
+
+    if (classified.kind === 'per_day') {
+      const resumeAtMs = getNextPacificMidnightMs(nowMs);
+      const resumeTaipeiStr = formatTaiwanDateTimeZh(resumeAtMs);
+      return {
+        whatHappened: `${rangePrefix}${stageText}時，今天的免費額度已用完`,
+        possibleCause:
+          '這個模型的每日免費請求次數（RPD）已達到今日上限，但已經完成的片段與逐字稿都已安全保留。',
+        suggestedAction: `額度預計會在台灣時間 ${resumeTaipeiStr}（美國太平洋時間午夜重置）恢復。你可以選擇等待恢復後繼續、到 Google AI Studio 開通付費額度，或在暫停卡片換用其他模型嘗試。`,
+        code: 'QUOTA_PER_DAY',
+        timestamp,
+        segmentRange: input.segmentRange,
+        rawMessage: preservedRaw,
+        quota: {
+          kind: 'per_day',
+          retryAfterSeconds: classified.retryAfterSeconds,
+          resumeAtMs,
+          quotaId: classified.quotaId,
+        },
+      };
+    }
+
+    if (classified.kind === 'spend_cap') {
+      return {
+        whatHappened: `${rangePrefix}${stageText}時，付費方案的花費上限已達`,
+        possibleCause:
+          'Google AI Studio 專案所設定的花費上限（Spend Cap／帳單上限）已用完，伺服器暫時停止接受新請求。',
+        suggestedAction:
+          '請前往 Google AI Studio 的 Spend 頁面檢查並調高專案花費上限，完成後再回來點擊「現在重試一次」繼續處理。',
+        code: 'QUOTA_SPEND_CAP',
+        timestamp,
+        segmentRange: input.segmentRange,
+        rawMessage: preservedRaw,
+        quota: {
+          kind: 'spend_cap',
+          retryAfterSeconds: classified.retryAfterSeconds,
+          quotaId: classified.quotaId,
+        },
+      };
+    }
+
     return {
-      whatHappened: `${rangePrefix}${stageText}時遭到暫時限流（額度或每分鐘請求次數已達上限）`,
-      possibleCause: '短時間內送出太多分析請求，或目前的 API 金鑰免費額度已暫時用完。',
-      suggestedAction: '請先休息約 1 分鐘後點擊「重試失敗片段」；若經常處理 2 小時以上的錄音，建議在 AI Studio 的 Secrets 設定具備付費額度的 API 金鑰。',
-      code: 'RATE_LIMIT_429',
+      whatHappened: `${rangePrefix}${stageText}時遇到額度限制（429），目前無法判斷確切類型`,
+      possibleCause:
+        'API 回傳了 429 或 RESOURCE_EXHAUSTED，但回傳內容中缺少明確的額度分類線索（可能是每分鐘限流、每日上限或專案限制）。',
+      suggestedAction:
+        '建議先等待 1 分鐘後再點「重試失敗片段」；若仍失敗，請等到隔天額度重置後再試，並可點擊「複製錯誤詳情」保存原始技術訊息以便檢查。',
+      code: quotaCode,
       timestamp,
       segmentRange: input.segmentRange,
-      rawMessage: msg,
+      rawMessage: preservedRaw,
+      quota: {
+        kind: 'unknown_quota',
+        retryAfterSeconds: classified.retryAfterSeconds,
+        quotaId: classified.quotaId,
+      },
     };
   }
 
@@ -897,3 +1748,874 @@ export function mapErrorToPlainChinese(input: {
     rawMessage: msg,
   };
 }
+
+const AUDIO_EXT_SET = new Set(['mp3', 'm4a', 'wav', 'aac', 'ogg', 'flac']);
+
+export function isSafeHttpUrl(rawUrl?: string): boolean {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+export function formatBytesZh(bytes?: number): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) {
+    return '未知大小';
+  }
+  if (bytes >= 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  if (bytes >= 1024) {
+    return `${Math.round(bytes / 1024)} KB`;
+  }
+  return `${Math.round(bytes)} B`;
+}
+
+export function formatLectureSourceLabel(
+  source?: LectureSource,
+  fallbackTitle?: string,
+): string {
+  if (!source || source.type === 'upload') return '本機上傳';
+  if (source.type === 'youtube') {
+    const channel = source.channelTitle?.trim();
+    const title = source.episodeTitle?.trim() || fallbackTitle?.trim() || 'YouTube 影片';
+    return channel ? `YouTube：${channel} – ${title}` : `YouTube：${title}`;
+  }
+  if (source.feedTitle && source.episodeTitle) {
+    return `Podcast：${source.feedTitle} – ${source.episodeTitle}`;
+  }
+  if (source.episodeTitle) {
+    return `Podcast：${source.episodeTitle}`;
+  }
+  if (source.feedTitle) {
+    return `Podcast：${source.feedTitle}`;
+  }
+  return '網路音檔連結';
+}
+
+const YOUTUBE_ID_REGEX = /^[A-Za-z0-9_-]{11}$/;
+
+export type ParsedYoutubeUrl =
+  | {
+      ok: true;
+      videoId: string;
+      canonicalUrl: string;
+      sourceHost: string;
+    }
+  | {
+      ok: false;
+      isPlaylistOrChannel: boolean;
+      reason: string;
+      sourceHost: string;
+    };
+
+/**
+ * 解析並嚴格驗證 YouTube 單一影片網址（支援 watch?v=、youtu.be/、/live/、/shorts/），拒絕播放清單與頻道網址
+ */
+export function parseYoutubeUrl(rawUrl: string): ParsedYoutubeUrl {
+  const trimmed = rawUrl.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return {
+      ok: false,
+      isPlaylistOrChannel: false,
+      reason: '網址格式不正確。',
+      sourceHost: '',
+    };
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return {
+      ok: false,
+      isPlaylistOrChannel: false,
+      reason: '只支援 http 或 https 網址。',
+      sourceHost: parsed.hostname.toLowerCase(),
+    };
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  const isYoutubeHost =
+    host === 'youtube.com' ||
+    host === 'www.youtube.com' ||
+    host === 'm.youtube.com' ||
+    host === 'music.youtube.com' ||
+    host === 'youtu.be';
+
+  if (!isYoutubeHost) {
+    return {
+      ok: false,
+      isPlaylistOrChannel: false,
+      reason: '不是 YouTube 網址。',
+      sourceHost: host,
+    };
+  }
+
+  const pathname = parsed.pathname;
+
+  // 播放清單與頻道網址：明確提醒「請貼單一影片連結」
+  if (
+    pathname === '/playlist' ||
+    pathname.startsWith('/playlist/') ||
+    pathname.startsWith('/@') ||
+    pathname.startsWith('/channel/') ||
+    pathname.startsWith('/c/') ||
+    pathname.startsWith('/user/') ||
+    pathname.startsWith('/feed/')
+  ) {
+    return {
+      ok: false,
+      isPlaylistOrChannel: true,
+      reason: '請貼單一影片連結',
+      sourceHost: host,
+    };
+  }
+
+  let candidateId: string | null = null;
+
+  if (host === 'youtu.be') {
+    const seg = pathname.split('/').filter(Boolean)[0] || '';
+    candidateId = seg;
+  } else if (pathname === '/watch') {
+    const v = parsed.searchParams.get('v');
+    if (!v && parsed.searchParams.has('list')) {
+      return {
+        ok: false,
+        isPlaylistOrChannel: true,
+        reason: '請貼單一影片連結',
+        sourceHost: host,
+      };
+    }
+    candidateId = v;
+  } else if (pathname.startsWith('/live/')) {
+    candidateId = pathname.slice('/live/'.length).split('/')[0] || null;
+  } else if (pathname.startsWith('/shorts/')) {
+    candidateId = pathname.slice('/shorts/'.length).split('/')[0] || null;
+  }
+
+  if (!candidateId || !YOUTUBE_ID_REGEX.test(candidateId)) {
+    return {
+      ok: false,
+      isPlaylistOrChannel: parsed.searchParams.has('list'),
+      reason: parsed.searchParams.has('list')
+        ? '請貼單一影片連結'
+        : '找不到有效的 YouTube 影片 ID，請確認網址格式（watch?v=、youtu.be/、/live/ 或 /shorts/）。',
+      sourceHost: host,
+    };
+  }
+
+  return {
+    ok: true,
+    videoId: candidateId,
+    canonicalUrl: `https://www.youtube.com/watch?v=${candidateId}`,
+    sourceHost: host,
+  };
+}
+
+export function buildYoutubeWatchAtUrl(videoId: string, seconds: number): string {
+  if (!YOUTUBE_ID_REGEX.test(videoId)) return 'https://www.youtube.com';
+  const safeSec = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0));
+  return `https://www.youtube.com/watch?v=${videoId}&t=${safeSec}s`;
+}
+
+function parseIpv4ToInt(ip: string): number | null {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return null;
+  let num = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const val = Number(part);
+    if (val < 0 || val > 255) return null;
+    num = (num << 8) | val;
+  }
+  return num >>> 0;
+}
+
+function isPrivateOrReservedIpv4Int(n: number): boolean {
+  const a = (n >>> 24) & 0xff;
+  const b = (n >>> 16) & 0xff;
+  const c = (n >>> 8) & 0xff;
+
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24
+  if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 TEST-NET-1
+  if (a === 192 && b === 88 && c === 99) return true; // 192.88.99.0/24 6to4 relay
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
+  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24
+  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24
+  if (a >= 224) return true; // multicast & reserved (224.0.0.0/4, 240.0.0.0/4)
+  return false;
+}
+
+function parseIpv6Hextets(raw: string): number[] | null {
+  let clean = raw.trim().toLowerCase();
+  if (clean.startsWith('[') && clean.endsWith(']')) {
+    clean = clean.slice(1, -1);
+  }
+  const zoneIdx = clean.indexOf('%');
+  if (zoneIdx >= 0) {
+    clean = clean.slice(0, zoneIdx);
+  }
+  if (!clean.includes(':')) return null;
+
+  // 若尾端為 IPv4 嵌合形式（如 ::ffff:127.0.0.1），先轉為兩個 16-bit hextets
+  const lastColon = clean.lastIndexOf(':');
+  const tail = clean.slice(lastColon + 1);
+  if (tail.includes('.')) {
+    const ipv4Int = parseIpv4ToInt(tail);
+    if (ipv4Int === null) return null;
+    const hi = ((ipv4Int >>> 16) & 0xffff).toString(16);
+    const lo = (ipv4Int & 0xffff).toString(16);
+    clean = `${clean.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+
+  const dblParts = clean.split('::');
+  if (dblParts.length > 2) return null;
+
+  const parseSide = (s: string): number[] | null => {
+    if (!s) return [];
+    const items = s.split(':');
+    const nums: number[] = [];
+    for (const item of items) {
+      if (!/^[0-9a-f]{1,4}$/.test(item)) return null;
+      nums.push(Number.parseInt(item, 16));
+    }
+    return nums;
+  };
+
+  if (dblParts.length === 1) {
+    const groups = parseSide(dblParts[0]);
+    return groups && groups.length === 8 ? groups : null;
+  }
+
+  const left = parseSide(dblParts[0]);
+  const right = parseSide(dblParts[1]);
+  if (!left || !right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...Array<number>(missing).fill(0), ...right];
+}
+
+/**
+ * 判斷 IPv4 或 IPv6（含 IPv4-mapped IPv6）是否屬於本機、內網或保留位址
+ */
+export function isPrivateOrReservedIp(ip: string): boolean {
+  const clean = ip.trim().replace(/^\[|\]$/g, '');
+  const ipv4Int = parseIpv4ToInt(clean);
+  if (ipv4Int !== null) {
+    return isPrivateOrReservedIpv4Int(ipv4Int);
+  }
+
+  const hextets = parseIpv6Hextets(clean);
+  if (!hextets) return false;
+
+  const allZeroExceptLast = hextets.slice(0, 7).every((h) => h === 0);
+  // :: (unspecified) 或 ::1 (loopback)
+  if (allZeroExceptLast && (hextets[7] === 0 || hextets[7] === 1)) {
+    return true;
+  }
+  // ::ffff:0:0/96 (IPv4-mapped) 或 ::/96 (IPv4-compatible)
+  if (
+    hextets.slice(0, 5).every((h) => h === 0) &&
+    (hextets[5] === 0xffff || hextets[5] === 0)
+  ) {
+    const embeddedV4 = ((hextets[6] << 16) | hextets[7]) >>> 0;
+    return isPrivateOrReservedIpv4Int(embeddedV4);
+  }
+  // NAT64 64:ff9b::/96 或 64:ff9b:1::/48
+  if (hextets[0] === 0x0064 && hextets[1] === 0xff9b) {
+    if (hextets[2] === 1) return true;
+    if (hextets[2] === 0 && hextets[3] === 0 && hextets[4] === 0 && hextets[5] === 0) {
+      const embeddedV4 = ((hextets[6] << 16) | hextets[7]) >>> 0;
+      return isPrivateOrReservedIpv4Int(embeddedV4);
+    }
+  }
+  // 100::/64 discard prefix
+  if (
+    hextets[0] === 0x0100 &&
+    hextets[1] === 0 &&
+    hextets[2] === 0 &&
+    hextets[3] === 0
+  ) {
+    return true;
+  }
+  // 2001:db8::/32 documentation
+  if (hextets[0] === 0x2001 && hextets[1] === 0x0db8) {
+    return true;
+  }
+  // fc00::/7 Unique Local Address (fc00:: ~ fdff::)
+  if ((hextets[0] & 0xfe00) === 0xfc00) {
+    return true;
+  }
+  // fe80::/10 Link-Local
+  if ((hextets[0] & 0xffc0) === 0xfe80) {
+    return true;
+  }
+  // fec0::/10 deprecated site-local
+  if ((hextets[0] & 0xffc0) === 0xfec0) {
+    return true;
+  }
+  // ff00::/8 multicast
+  if ((hextets[0] & 0xff00) === 0xff00) {
+    return true;
+  }
+
+  return false;
+}
+
+export function isBlockedHostname(hostname: string): boolean {
+  const lower = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!lower) return true;
+  if (
+    lower === 'localhost' ||
+    lower.endsWith('.localhost') ||
+    lower.endsWith('.local') ||
+    lower.endsWith('.internal') ||
+    lower === 'ip6-localhost' ||
+    lower === 'ip6-loopback' ||
+    lower === 'metadata.google.internal' ||
+    lower === 'metadata'
+  ) {
+    return true;
+  }
+  return isPrivateOrReservedIp(lower);
+}
+
+export type SourceUrlClassification =
+  | {
+      kind: 'invalid_url';
+      reason: string;
+    }
+  | {
+      kind: 'blocked_private';
+      reason: string;
+    }
+  | {
+      kind: 'unsupported';
+      title: string;
+      reason: string;
+      suggestion: string;
+      sourceHost: string;
+    }
+  | {
+      kind: 'youtube';
+      normalizedUrl: string;
+      sourceHost: string;
+      videoId: string;
+    }
+  | {
+      kind: 'apple_podcasts';
+      normalizedUrl: string;
+      sourceHost: string;
+      podcastId?: string;
+      episodeId?: string;
+    }
+  | {
+      kind: 'direct_audio';
+      normalizedUrl: string;
+      sourceHost: string;
+      extension: string;
+    }
+  | {
+      kind: 'rss_or_probe';
+      normalizedUrl: string;
+      sourceHost: string;
+    };
+
+/**
+ * 依據網址結構判斷來源類型（YouTube 單一影片、直接音檔、Apple Podcasts、RSS 候選、不支援平台或被擋下的內網）
+ */
+export function classifySourceUrl(rawUrl: string): SourceUrlClassification {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return { kind: 'invalid_url', reason: '請先貼上要解析的網址。' };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { kind: 'invalid_url', reason: '網址格式無效，請確認是否包含完整的 http:// 或 https://。' };
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { kind: 'invalid_url', reason: '只支援 http:// 或 https:// 公開網址。' };
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  if (isBlockedHostname(host)) {
+    return {
+      kind: 'blocked_private',
+      reason: '此網址指向本機或內部保留網路位址，基於安全考量已封鎖。',
+    };
+  }
+
+  if (host === 'open.spotify.com' || host === 'spotify.com' || host.endsWith('.spotify.com')) {
+    return {
+      kind: 'unsupported',
+      title: 'Spotify 節目連結',
+      sourceHost: host,
+      reason: 'Spotify 節目有版權保護，無法直接讀取音訊內容。',
+      suggestion: '若有該節目的公開 Podcast RSS 連結，請改貼 RSS 網址，或到節目官網尋找 RSS Feed。',
+    };
+  }
+
+  if (
+    host === 'youtube.com' ||
+    host === 'www.youtube.com' ||
+    host === 'm.youtube.com' ||
+    host === 'music.youtube.com' ||
+    host === 'youtu.be'
+  ) {
+    const yt = parseYoutubeUrl(trimmed);
+    if (yt.ok) {
+      return {
+        kind: 'youtube',
+        normalizedUrl: yt.canonicalUrl,
+        sourceHost: yt.sourceHost,
+        videoId: yt.videoId,
+      };
+    }
+    return {
+      kind: 'unsupported',
+      title: yt.isPlaylistOrChannel ? '不支援的 YouTube 清單或頻道網址' : '無法辨識的 YouTube 連結',
+      sourceHost: host,
+      reason: yt.reason,
+      suggestion: '請打開單一支公開 YouTube 影片，複製瀏覽器網址列的單一影片連結（例如 youtube.com/watch?v=... 或 youtu.be/...）。',
+    };
+  }
+
+  if (host === 'podcasts.apple.com') {
+    const idMatch = parsed.pathname.match(/\/id(\d+)/);
+    const episodeId = parsed.searchParams.get('i') || undefined;
+    return {
+      kind: 'apple_podcasts',
+      normalizedUrl: parsed.toString(),
+      sourceHost: host,
+      podcastId: idMatch?.[1],
+      episodeId,
+    };
+  }
+
+  if (host === 'music.apple.com' || host === 'podcasts.google.com' || host.endsWith('.kkbox.com') || host === 'kkbox.com') {
+    return {
+      kind: 'unsupported',
+      title: '受限制的串流平台連結',
+      sourceHost: host,
+      reason: '此串流平台未提供公開音檔直連或需登入驗證，無法直接讀取音訊。',
+      suggestion: '若有公開的 Podcast RSS 連結或 Apple Podcasts（podcasts.apple.com）連結，請改貼該網址。',
+    };
+  }
+
+  const extMatch = parsed.pathname.toLowerCase().match(/\.([a-z0-9]{2,5})$/);
+  const ext = extMatch?.[1] || '';
+  if (AUDIO_EXT_SET.has(ext)) {
+    return {
+      kind: 'direct_audio',
+      normalizedUrl: parsed.toString(),
+      sourceHost: host,
+      extension: ext,
+    };
+  }
+
+  return {
+    kind: 'rss_or_probe',
+    normalizedUrl: parsed.toString(),
+    sourceHost: host,
+  };
+}
+
+/**
+ * 將 itunes:duration（支援 "1:02:03"、"3723"、"62:03"）轉為秒數
+ */
+export function parseItunesDuration(raw: string | number | undefined): number | undefined {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : undefined;
+  }
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+
+  if (/^\d+(\.\d+)?$/.test(trimmed)) {
+    const sec = Math.round(Number.parseFloat(trimmed));
+    return Number.isFinite(sec) && sec > 0 ? sec : undefined;
+  }
+
+  if (trimmed.includes(':')) {
+    const parts = trimmed.split(':').map((p) => p.trim());
+    if (parts.length < 2 || parts.length > 3) return undefined;
+    const nums = parts.map((p) => (/^\d+(\.\d+)?$/.test(p) ? Number.parseFloat(p) : Number.NaN));
+    if (nums.some((n) => !Number.isFinite(n) || n < 0)) return undefined;
+    if (nums.length === 3) {
+      return Math.round(nums[0] * 3600 + nums[1] * 60 + nums[2]);
+    }
+    // 2 parts: mm:ss（含超過 60 分鐘的寫法如 62:03 -> 3723）
+    return Math.round(nums[0] * 60 + nums[1]);
+  }
+
+  return undefined;
+}
+
+function decodeXmlEntities(text: string): string {
+  return text
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_m, dec) => String.fromCharCode(Number(dec)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => String.fromCharCode(Number.parseInt(hex, 16)))
+    .replace(/<[^>]+>/g, '')
+    .trim();
+}
+
+function extractFirstTagText(xmlFragment: string, tagNames: string[]): string | undefined {
+  for (const tag of tagNames) {
+    const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const match = xmlFragment.match(
+      new RegExp(`<${escaped}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${escaped}>`, 'i'),
+    );
+    if (match?.[1]) {
+      const cleaned = decodeXmlEntities(match[1]);
+      if (cleaned) return cleaned;
+    }
+  }
+  return undefined;
+}
+
+function parseTagAttributes(attrString: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  const attrRegex = /([a-zA-Z0-9_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  let m: RegExpExecArray | null;
+  while ((m = attrRegex.exec(attrString)) !== null) {
+    attrs[m[1].toLowerCase()] = decodeXmlEntities(m[2] ?? m[3] ?? '');
+  }
+  return attrs;
+}
+
+/**
+ * 解析 Podcast RSS XML，回傳頻道名稱與最多 30 集含音訊附件的單集清單
+ */
+export function parsePodcastRssXml(
+  xmlText: string,
+  sourceUrl: string,
+  maxEpisodes = 30,
+): { feedTitle: string; episodes: ResolvedEpisode[] } {
+  const trimmed = xmlText.trim();
+  const looksLikeRss =
+    /<rss[\s>]/i.test(trimmed) ||
+    /<channel[\s>]/i.test(trimmed) ||
+    /<feed[\s>]/i.test(trimmed);
+  if (!looksLikeRss) {
+    const err = new Error('RSS_PARSE_ERROR: Invalid RSS or Atom XML structure') as Error & {
+      code?: string;
+      status?: number;
+    };
+    err.code = 'RSS_PARSE_ERROR';
+    err.status = 400;
+    throw err;
+  }
+
+  const firstItemIdx = trimmed.search(/<item[\s>]/i);
+  const channelHeader = firstItemIdx >= 0 ? trimmed.slice(0, firstItemIdx) : trimmed;
+  const feedTitle = extractFirstTagText(channelHeader, ['title']) || 'Podcast 節目';
+
+  const itemMatches = trimmed.match(/<item(?:\s[^>]*)?>[\s\S]*?<\/item>/gi) || [];
+  const episodes: ResolvedEpisode[] = [];
+
+  for (let i = 0; i < itemMatches.length; i++) {
+    const itemXml = itemMatches[i];
+    const encMatch = itemXml.match(/<enclosure\b([^>]*)\/?>/i);
+    if (!encMatch) continue;
+
+    const attrs = parseTagAttributes(encMatch[1]);
+    const rawEncUrl = attrs.url;
+    if (!rawEncUrl) continue;
+
+    let resolvedAudioUrl: string;
+    try {
+      const u = new URL(rawEncUrl, sourceUrl);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') continue;
+      resolvedAudioUrl = u.toString();
+    } catch {
+      continue;
+    }
+
+    const mimeType = attrs.type || undefined;
+    if (mimeType && !mimeType.toLowerCase().startsWith('audio/') && !mimeType.toLowerCase().startsWith('video/') && !mimeType.toLowerCase().includes('ogg')) {
+      // 某些 RSS 會錯標為 application/octet-stream，若副檔名為音訊仍保留
+      const pathLower = resolvedAudioUrl.toLowerCase();
+      if (!/\.(mp3|m4a|wav|aac|ogg|flac|mp4)(\?|$)/i.test(pathLower)) {
+        continue;
+      }
+    }
+
+    const title = extractFirstTagText(itemXml, ['itunes:title', 'title']) || `第 ${i + 1} 集`;
+    const publishedAtRaw = extractFirstTagText(itemXml, ['pubDate', 'dc:date', 'published']);
+    const durationRaw = extractFirstTagText(itemXml, ['itunes:duration', 'duration']);
+    const durationSeconds = parseItunesDuration(durationRaw);
+    const lengthNum = attrs.length ? Number.parseInt(attrs.length, 10) : Number.NaN;
+    const sizeBytes = Number.isFinite(lengthNum) && lengthNum > 0 ? lengthNum : undefined;
+    const guid = extractFirstTagText(itemXml, ['guid']) || `${i}-${resolvedAudioUrl}`;
+
+    episodes.push({
+      id: guid,
+      title,
+      audioUrl: resolvedAudioUrl,
+      publishedAt: publishedAtRaw,
+      durationSeconds,
+      sizeBytes,
+      mimeType,
+    });
+
+    if (episodes.length >= maxEpisodes) break;
+  }
+
+  if (episodes.length === 0) {
+    const err = new Error('NO_AUDIO_ENCLOSURE: No audio enclosure found in RSS feed') as Error & {
+      code?: string;
+      status?: number;
+    };
+    err.code = 'NO_AUDIO_ENCLOSURE';
+    err.status = 400;
+    throw err;
+  }
+
+  return { feedTitle, episodes };
+}
+
+/**
+ * YouTube 時間戳防呆判斷：
+ * 模型有時會回傳整支影片的絕對時間（而非從片段開頭 0 秒算起）。
+ * 若這一段所有句子的 startSeconds 均落在 [fetchStartSeconds - 30, fetchEndSeconds + 30]，
+ * 視為絕對時間並回傳 true（僅當 fetchStartSeconds > 0 時有意義）。
+ */
+export function detectAbsoluteYoutubeTimestamps(
+  rawStartSecondsList: number[],
+  fetchStartSeconds: number,
+  fetchEndSeconds: number,
+  toleranceSeconds = 30,
+): boolean {
+  if (fetchStartSeconds <= 0 || rawStartSecondsList.length === 0) {
+    return false;
+  }
+  const minBound = Math.max(0, fetchStartSeconds - toleranceSeconds);
+  const maxBound = fetchEndSeconds + toleranceSeconds;
+  return rawStartSecondsList.every(
+    (s) => Number.isFinite(s) && s >= minBound && s <= maxBound,
+  );
+}
+
+/**
+ * 將 YouTube 分段逐字稿轉為整支影片的絕對時間：
+ * 自動偵測模型回傳的是絕對時間還是相對時間，再套用統一的位移與區間裁切。
+ */
+export function normalizeYoutubeSegmentUtterances(
+  rawItems: RawModelUtterance[],
+  segmentFetchStartSeconds: number,
+  segmentFetchEndSeconds: number,
+  segmentIndex: number,
+  toleranceSeconds = 30,
+): TranscriptUtterance[] {
+  const validStarts = rawItems
+    .filter((item) => item && typeof item.text === 'string' && item.text.trim().length > 0)
+    .map((item) => (Number.isFinite(item.startSeconds) ? Math.max(0, item.startSeconds) : 0));
+
+  const isAbsolute = detectAbsoluteYoutubeTimestamps(
+    validStarts,
+    segmentFetchStartSeconds,
+    segmentFetchEndSeconds,
+    toleranceSeconds,
+  );
+
+  const adjustedItems = isAbsolute
+    ? rawItems.map((item) => ({
+        ...item,
+        startSeconds: Math.max(0, (item.startSeconds || 0) - segmentFetchStartSeconds),
+      }))
+    : rawItems;
+
+  return normalizeSegmentUtterances(
+    adjustedItems,
+    segmentFetchStartSeconds,
+    segmentFetchEndSeconds,
+    segmentIndex,
+  );
+}
+
+export const YOUTUBE_DAILY_QUOTA_STORAGE_KEY = 'class_recap_yt_daily_usage_v1';
+
+export function getTaiwanDateKey(nowMs = Date.now()): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Taipei',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date(nowMs));
+  } catch {
+    const taiwan = new Date(nowMs + 8 * 3600 * 1000);
+    return taiwan.toISOString().slice(0, 10);
+  }
+}
+
+export function formatHoursMinutesZh(seconds: number): string {
+  const safe = Math.max(0, Math.round(Number.isFinite(seconds) ? seconds : 0));
+  const totalMinutes = Math.floor(safe / 60);
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours > 0) {
+    return `${hours} 小時 ${minutes} 分`;
+  }
+  if (minutes > 0) {
+    return `${minutes} 分鐘`;
+  }
+  return safe > 0 ? '不到 1 分鐘' : '0 分鐘';
+}
+
+export function computeYoutubeQuotaSummary(
+  usedTodaySeconds: number,
+  videoSeconds: number,
+  dailyLimitSeconds = 8 * 3600,
+) {
+  const safeUsed = Math.max(0, usedTodaySeconds);
+  const safeVideo = Math.max(0, videoSeconds);
+  const remainingBeforeSeconds = Math.max(0, dailyLimitSeconds - safeUsed);
+  const projectedTotalSeconds = safeUsed + safeVideo;
+  return {
+    usedTodaySeconds: safeUsed,
+    remainingBeforeSeconds,
+    projectedTotalSeconds,
+    exceedsAfterVideo: projectedTotalSeconds > dailyLimitSeconds,
+    alreadyExceeded: safeUsed >= dailyLimitSeconds,
+    videoDurationText: formatHoursMinutesZh(safeVideo),
+    usedText: formatHoursMinutesZh(safeUsed),
+    remainingText: formatHoursMinutesZh(remainingBeforeSeconds),
+  };
+}
+
+export function readYoutubeDailyUsageSeconds(nowMs = Date.now()): number {
+  if (typeof localStorage === 'undefined') return 0;
+  try {
+    const raw = localStorage.getItem(YOUTUBE_DAILY_QUOTA_STORAGE_KEY);
+    if (!raw) return 0;
+    const parsed = JSON.parse(raw) as { date?: string; seconds?: number };
+    if (parsed.date !== getTaiwanDateKey(nowMs)) return 0;
+    return typeof parsed.seconds === 'number' && parsed.seconds > 0 ? parsed.seconds : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function addYoutubeDailyUsageSeconds(deltaSeconds: number, nowMs = Date.now()): number {
+  if (typeof localStorage === 'undefined') return 0;
+  const current = readYoutubeDailyUsageSeconds(nowMs);
+  const next = current + Math.max(0, Math.round(deltaSeconds));
+  try {
+    localStorage.setItem(
+      YOUTUBE_DAILY_QUOTA_STORAGE_KEY,
+      JSON.stringify({ date: getTaiwanDateKey(nowMs), seconds: next }),
+    );
+  } catch {
+    // ignore storage errors
+  }
+  return next;
+}
+
+function secondsToSrtTime(rawSeconds: number): string {
+  const safe = Math.max(0, Number.isFinite(rawSeconds) ? rawSeconds : 0);
+  const ms = Math.round((safe - Math.floor(safe)) * 1000);
+  return `${secondsToHms(Math.floor(safe))},${String(ms).padStart(3, '0')}`;
+}
+
+export function formatTranscriptTxt(
+  session: Pick<LectureSession, 'title' | 'durationSeconds' | 'source' | 'transcript'>,
+): string {
+  const lines: string[] = [
+    `標題：${session.title}`,
+    `來源：${formatLectureSourceLabel(session.source, session.title)}`,
+  ];
+  if (session.source?.url) {
+    lines.push(`原始連結：${session.source.url}`);
+  }
+  lines.push(`時長：${secondsToHms(session.durationSeconds)}`, '');
+
+  const groups = groupUtterancesByTopic(session.transcript);
+  for (const g of groups) {
+    lines.push(`【${g.topic}】`);
+    for (const u of g.utterances) {
+      lines.push(`[${secondsToHms(u.startSeconds)}] ${u.speaker}：${u.text}`);
+    }
+    lines.push('');
+  }
+  return lines.join('\n').trim() + '\n';
+}
+
+export function formatTranscriptMarkdown(
+  session: Pick<LectureSession, 'title' | 'durationSeconds' | 'source' | 'transcript'>,
+): string {
+  const lines: string[] = [
+    `# ${session.title}`,
+    '',
+    `- **來源**：${formatLectureSourceLabel(session.source, session.title)}`,
+  ];
+  if (session.source?.url) {
+    lines.push(`- **原始連結**：${session.source.url}`);
+  }
+  lines.push(`- **總時長**：${secondsToHms(session.durationSeconds)}`, '');
+
+  const groups = groupUtterancesByTopic(session.transcript);
+  for (const g of groups) {
+    lines.push(`## ${g.topic}（${secondsToHms(g.startSeconds)} 起）`, '');
+    for (const u of g.utterances) {
+      lines.push(`- **[${secondsToHms(u.startSeconds)}] ${u.speaker}**：${u.text}`);
+    }
+    lines.push('');
+  }
+  return lines.join('\n').trim() + '\n';
+}
+
+export function formatTranscriptSrt(
+  session: Pick<LectureSession, 'title' | 'durationSeconds' | 'source' | 'transcript'>,
+): string {
+  const headerLines = [
+    `# 標題：${session.title}`,
+    `# 來源：${formatLectureSourceLabel(session.source, session.title)}`,
+  ];
+  if (session.source?.url) {
+    headerLines.push(`# 原始連結：${session.source.url}`);
+  }
+
+  const utterances = [...session.transcript].sort((a, b) => a.startSeconds - b.startSeconds);
+  const blocks: string[] = [];
+
+  for (let i = 0; i < utterances.length; i++) {
+    const cur = utterances[i];
+    const next = utterances[i + 1];
+    const startSec = Math.max(0, cur.startSeconds);
+    const endSec = next
+      ? Math.max(startSec + 1, Math.min(next.startSeconds, startSec + 12))
+      : Math.max(startSec + 3, Math.min(session.durationSeconds || startSec + 5, startSec + 8));
+
+    blocks.push(
+      `${i + 1}\n${secondsToSrtTime(startSec)} --> ${secondsToSrtTime(endSec)}\n${cur.speaker}：${cur.text}`,
+    );
+  }
+
+  return `${headerLines.join('\n')}\n\n${blocks.join('\n\n')}\n`;
+}
+

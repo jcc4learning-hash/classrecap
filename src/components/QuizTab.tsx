@@ -24,6 +24,7 @@ import {
   secondsToHms,
 } from '../utils/lectureLogic';
 import { ErrorCard } from './ErrorCard';
+import { TimestampAction } from './TimestampAction';
 
 const QUESTION_TYPE_LABELS: Record<QuizQuestion['type'], string> = {
   single_choice: '單選題',
@@ -45,6 +46,7 @@ interface QuizTabProps {
     userAnswer: string,
   ) => Promise<{ score: number; isCorrect: boolean; feedback: string }>;
   onSeekAndPlay: (seconds: number) => void;
+  externalVideoId?: string;
 }
 
 export function QuizTab({
@@ -56,6 +58,7 @@ export function QuizTab({
   onSaveAttempt,
   onGradeSubjective,
   onSeekAndPlay,
+  externalVideoId,
 }: QuizTabProps) {
   const [count, setCount] = useState<number>(
     quiz?.count && [10, 15, 20, 30].includes(quiz.count) ? quiz.count : 15,
@@ -343,13 +346,13 @@ export function QuizTab({
                     <span>
                       記憶卡 {cardIndex + 1} / {flashcards.length} · {card.conceptTag}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => onSeekAndPlay(card.startSeconds)}
+                    <TimestampAction
+                      seconds={card.startSeconds}
+                      externalVideoId={externalVideoId}
+                      onSeekAndPlay={onSeekAndPlay}
+                      label={`[${secondsToHms(card.startSeconds)}] 回聽原段`}
                       className="px-2 py-0.5 rounded font-mono bg-slate-100 dark:bg-slate-800 text-sky-800 dark:text-sky-300 cursor-pointer"
-                    >
-                      [{secondsToHms(card.startSeconds)}] 回聽原段
-                    </button>
+                    />
                   </div>
 
                   <button
@@ -458,13 +461,13 @@ export function QuizTab({
                     </span>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => onSeekAndPlay(q.startSeconds)}
+                  <TimestampAction
+                    seconds={q.startSeconds}
+                    externalVideoId={externalVideoId}
+                    onSeekAndPlay={onSeekAndPlay}
+                    label={`[${secondsToHms(q.startSeconds)}] 回聽原段`}
                     className="px-2 py-0.5 rounded font-mono tabular-nums bg-slate-100 dark:bg-slate-800 text-sky-800 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/60 cursor-pointer"
-                  >
-                    [{secondsToHms(q.startSeconds)}] 回聽錄音
-                  </button>
+                  />
                 </div>
 
                 <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 leading-relaxed">

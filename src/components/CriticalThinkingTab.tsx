@@ -11,8 +11,8 @@ import {
   Sparkles,
 } from 'lucide-react';
 import type { CriticalThinkingData, PlainErrorDetail } from '../types/lecture';
-import { secondsToHms } from '../utils/lectureLogic';
 import { ErrorCard } from './ErrorCard';
+import { TimestampAction } from './TimestampAction';
 
 interface CriticalThinkingTabProps {
   criticalThinking?: CriticalThinkingData;
@@ -21,6 +21,7 @@ interface CriticalThinkingTabProps {
   onGenerate: () => void;
   onSeekAndPlay: (seconds: number) => void;
   onAskSocraticFeedback: (questionId: string, userResponse: string) => Promise<void>;
+  externalVideoId?: string;
 }
 
 export function CriticalThinkingTab({
@@ -30,6 +31,7 @@ export function CriticalThinkingTab({
   onGenerate,
   onSeekAndPlay,
   onAskSocraticFeedback,
+  externalVideoId,
 }: CriticalThinkingTabProps) {
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [loadingQuestionId, setLoadingQuestionId] = useState<string | null>(null);
@@ -135,13 +137,12 @@ export function CriticalThinkingTab({
                 <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
                   {item.statement}
                 </h3>
-                <button
-                  type="button"
-                  onClick={() => onSeekAndPlay(item.startSeconds)}
+                <TimestampAction
+                  seconds={item.startSeconds}
+                  externalVideoId={externalVideoId}
+                  onSeekAndPlay={onSeekAndPlay}
                   className="px-2 py-0.5 rounded font-mono text-xs tabular-nums bg-slate-100 dark:bg-slate-800 text-sky-800 dark:text-sky-300 cursor-pointer shrink-0"
-                >
-                  [{secondsToHms(item.startSeconds)}]
-                </button>
+                />
               </div>
               <p className="text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
                 <strong>隱含前提：</strong>
@@ -176,13 +177,12 @@ export function CriticalThinkingTab({
                     針對論點：{item.mainClaim}
                   </h3>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => onSeekAndPlay(item.startSeconds)}
+                <TimestampAction
+                  seconds={item.startSeconds}
+                  externalVideoId={externalVideoId}
+                  onSeekAndPlay={onSeekAndPlay}
                   className="px-2 py-0.5 rounded font-mono text-xs tabular-nums bg-slate-100 dark:bg-slate-800 text-sky-800 dark:text-sky-300 cursor-pointer shrink-0"
-                >
-                  [{secondsToHms(item.startSeconds)}]
-                </button>
+                />
               </div>
               <p className="text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
                 {item.counterpoint}
@@ -226,13 +226,12 @@ export function CriticalThinkingTab({
                     {ev.claim}
                   </h3>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => onSeekAndPlay(ev.startSeconds)}
+                <TimestampAction
+                  seconds={ev.startSeconds}
+                  externalVideoId={externalVideoId}
+                  onSeekAndPlay={onSeekAndPlay}
                   className="px-2 py-0.5 rounded font-mono text-xs tabular-nums bg-slate-100 dark:bg-slate-800 text-sky-800 dark:text-sky-300 cursor-pointer shrink-0"
-                >
-                  [{secondsToHms(ev.startSeconds)}]
-                </button>
+                />
               </div>
               <p className="text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
                 {ev.note}
@@ -262,13 +261,12 @@ export function CriticalThinkingTab({
                   <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
                     {b.concept}
                   </h3>
-                  <button
-                    type="button"
-                    onClick={() => onSeekAndPlay(b.startSeconds)}
+                  <TimestampAction
+                    seconds={b.startSeconds}
+                    externalVideoId={externalVideoId}
+                    onSeekAndPlay={onSeekAndPlay}
                     className="px-2 py-0.5 rounded font-mono text-xs tabular-nums bg-slate-100 dark:bg-slate-800 text-sky-800 dark:text-sky-300 cursor-pointer"
-                  >
-                    [{secondsToHms(b.startSeconds)}]
-                  </button>
+                  />
                 </div>
                 <p className="text-sm text-slate-700 dark:text-slate-300">{b.limitation}</p>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -294,13 +292,12 @@ export function CriticalThinkingTab({
                   <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
                     {c.concept} → {c.targetDomain}
                   </h3>
-                  <button
-                    type="button"
-                    onClick={() => onSeekAndPlay(c.startSeconds)}
+                  <TimestampAction
+                    seconds={c.startSeconds}
+                    externalVideoId={externalVideoId}
+                    onSeekAndPlay={onSeekAndPlay}
                     className="px-2 py-0.5 rounded font-mono text-xs tabular-nums bg-slate-100 dark:bg-slate-800 text-sky-800 dark:text-sky-300 cursor-pointer"
-                  >
-                    [{secondsToHms(c.startSeconds)}]
-                  </button>
+                  />
                 </div>
                 <p className="text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
                   {c.realWorldCase}
@@ -338,13 +335,12 @@ export function CriticalThinkingTab({
                   <span>
                     問題 {idx + 1} · {sq.level}
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => onSeekAndPlay(sq.startSeconds)}
+                  <TimestampAction
+                    seconds={sq.startSeconds}
+                    externalVideoId={externalVideoId}
+                    onSeekAndPlay={onSeekAndPlay}
                     className="px-2 py-0.5 rounded font-mono tabular-nums bg-slate-100 dark:bg-slate-800 text-sky-800 dark:text-sky-300 cursor-pointer"
-                  >
-                    [{secondsToHms(sq.startSeconds)}]
-                  </button>
+                  />
                 </div>
 
                 <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 leading-relaxed">

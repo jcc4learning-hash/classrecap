@@ -19,9 +19,11 @@ import type { PlainErrorDetail, TranscriptUtterance } from './src/types/lecture.
 import {
   buildSegmentJobDedupKey,
   buildSegmentPlan,
+  classifyQuotaError,
   isExpiredByAge,
   mapErrorToPlainChinese,
   secondsToHms,
+  type QuotaClassification,
 } from './src/utils/lectureLogic.ts';
 import {
   critiqueSocraticResponse,
@@ -32,8 +34,15 @@ import {
   gradeShortAnswer,
   initMediaTools,
   probeAudioDuration,
+  probeRemoteMediaAudioStream,
   transcribeSegmentWithFallbacks,
+  transcribeYoutubeSegment,
 } from './server/geminiPipeline.ts';
+import {
+  downloadRemoteAudioSafely,
+  resolveMediaSourceUrl,
+} from './server/sourceResolver.ts';
+import { parseYoutubeUrl } from './src/utils/lectureLogic.ts';
 
 const UPLOAD_ROOT = path.resolve(os.tmpdir(), 'lecture-analyzer-uploads');
 fs.mkdirSync(UPLOAD_ROOT, { recursive: true });
@@ -66,27 +75,69 @@ const upload = multer({
   },
 });
 
+const PRESERVED_EXPLICIT_CODES = new Set([
+  'INVALID_URL',
+  'BLOCKED_PRIVATE_IP',
+  'AUTH_REQUIRED',
+  'REMOTE_FILE_TOO_LARGE',
+  'DOWNLOAD_STALLED',
+  'DOWNLOAD_INTERRUPTED',
+  'RSS_PARSE_ERROR',
+  'NO_AUDIO_ENCLOSURE',
+  'NOT_AUDIO_FILE',
+  'UNREACHABLE_URL',
+  'UNSUPPORTED_SOURCE_PLATFORM',
+  'YOUTUBE_UNAVAILABLE',
+  'YOUTUBE_RESTRICTED',
+  'YOUTUBE_PLAYLIST_NOT_SUPPORTED',
+  'SESSION_EXPIRED',
+  'QUOTA_PER_MINUTE',
+  'QUOTA_PER_DAY',
+  'QUOTA_SPEND_CAP',
+  'QUOTA_UNKNOWN',
+]);
+
 function toPlainErrorWithStatus(
   err: unknown,
   context: { stage: string; segmentRange?: string; fileNameHint?: string },
 ): { status: number; plainError: PlainErrorDetail } {
-  const anyErr = err as { status?: number; code?: string; message?: string };
+  const anyErr = err as {
+    status?: number;
+    code?: string;
+    message?: string;
+    details?: unknown;
+    quotaClassification?: QuotaClassification;
+    preservedRawMessage?: string;
+  };
   const msg = String(anyErr?.message || 'Unknown error');
   let status = anyErr?.status || 500;
   let explicitCode = anyErr?.code;
+  const quotaClass = anyErr?.quotaClassification || classifyQuotaError(err);
+
   if (explicitCode === 'FFMPEG_MISSING' || msg.includes('FFMPEG_MISSING') || msg.includes('ENOENT')) {
     status = 500;
     explicitCode = 'FFMPEG_MISSING';
-  } else if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) status = 429;
-  else if (msg.includes('401') || msg.includes('API_KEY_INVALID') || msg.includes('Missing GEMINI_API_KEY')) status = 401;
-  else if (msg.includes('403') || msg.includes('PERMISSION_DENIED')) status = 403;
-  else if (msg.toLowerCase().includes('timeout') || msg.toLowerCase().includes('aborted')) status = 504;
-  else if (msg.includes('unsupported') || msg.includes('ffprobe')) status = 400;
+  } else if (explicitCode && PRESERVED_EXPLICIT_CODES.has(explicitCode.toUpperCase())) {
+    explicitCode = explicitCode.toUpperCase();
+    if (explicitCode.startsWith('QUOTA_')) status = 429;
+  } else if (quotaClass || msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
+    status = 429;
+  } else if (msg.includes('401') || msg.includes('API_KEY_INVALID') || msg.includes('Missing GEMINI_API_KEY')) {
+    status = 401;
+  } else if (msg.includes('403') || msg.includes('PERMISSION_DENIED')) {
+    status = 403;
+  } else if (msg.toLowerCase().includes('timeout') || msg.toLowerCase().includes('aborted')) {
+    status = 504;
+  } else if (msg.includes('unsupported') || msg.includes('ffprobe')) {
+    status = 400;
+  }
 
   const plainError = mapErrorToPlainChinese({
     status,
     code: explicitCode,
-    message: msg,
+    message: anyErr?.preservedRawMessage || msg,
+    details: anyErr?.details,
+    quotaClassification: quotaClass,
     stage: context.stage,
     segmentRange: context.segmentRange,
     fileNameHint: context.fileNameHint,
@@ -129,11 +180,39 @@ interface TranscriptionJob {
     utterances: TranscriptUtterance[];
     didSubSplit: boolean;
     durationMs: number;
+    modelUsed?: string;
   };
   error?: PlainErrorDetail;
 }
 
 const transcriptionJobs = new Map<string, TranscriptionJob>();
+
+interface RemoteDownloadJob {
+  jobId: string;
+  audioUrl: string;
+  status: 'downloading' | 'probing' | 'done' | 'failed';
+  downloadedBytes: number;
+  totalBytes: number | null;
+  startedAt: number;
+  finishedAt?: number;
+  result?: {
+    serverSessionId: string;
+    durationSeconds: number;
+    segments: ReturnType<typeof buildSegmentPlan>;
+    fileName: string;
+    fileSize: number;
+    mimeType: string;
+    models: {
+      transcription: string;
+      summary: string;
+      quiz: string;
+      criticalThinking: string;
+    };
+  };
+  error?: PlainErrorDetail;
+}
+
+const downloadJobs = new Map<string, RemoteDownloadJob>();
 
 async function cleanupLeftoverUploadFiles(): Promise<void> {
   try {
@@ -172,6 +251,16 @@ async function cleanupExpiredServerState(): Promise<void> {
       isExpiredByAge(job.finishedAt, now, APP_CONFIG.COMPLETED_JOB_TTL_MS)
     ) {
       transcriptionJobs.delete(jobId);
+    }
+  }
+
+  for (const [jobId, job] of downloadJobs.entries()) {
+    if (
+      (job.status === 'done' || job.status === 'failed') &&
+      job.finishedAt &&
+      isExpiredByAge(job.finishedAt, now, APP_CONFIG.COMPLETED_JOB_TTL_MS)
+    ) {
+      downloadJobs.delete(jobId);
     }
   }
 }
@@ -412,29 +501,254 @@ async function startServer() {
     }
   });
 
-  // 2. 逐段轉錄（背景工作 + 去重 + 15 分鐘總逾時，立即回傳 202 { jobId }）
-  app.post('/api/audio/transcribe-segment', async (req, res) => {
-    const { serverSessionId, segmentIndex, fetchStartSeconds, fetchEndSeconds } = req.body || {};
-    const sid = String(serverSessionId || '');
-    const session = audioSessions.get(sid);
+  // 1D. 解析外部連結（Podcast RSS / Apple Podcasts / 直接音檔 / YouTube）
+  app.post('/api/source/resolve', async (req, res) => {
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    if (!rawUrl) {
+      return sendPlainError(
+        res,
+        Object.assign(new Error('URL is empty'), { code: 'INVALID_URL', status: 400 }),
+        { stage: '解析連結' },
+      );
+    }
+    try {
+      const resolved = await resolveMediaSourceUrl(rawUrl);
+      res.json(resolved);
+    } catch (err) {
+      sendPlainError(res, err, { stage: '解析連結' });
+    }
+  });
+
+  // 1E. 背景安全下載遠端音檔並建立音檔分析工作階段
+  app.post('/api/source/download', (req, res) => {
+    const audioUrl = typeof req.body?.audioUrl === 'string' ? req.body.audioUrl.trim() : '';
+    const fileNameHint =
+      typeof req.body?.fileNameHint === 'string' ? req.body.fileNameHint.trim() : undefined;
+
+    if (!audioUrl) {
+      return sendPlainError(
+        res,
+        Object.assign(new Error('Missing audioUrl'), { code: 'INVALID_URL', status: 400 }),
+        { stage: '下載遠端音檔' },
+      );
+    }
+
+    const jobId = crypto.randomUUID();
+    const job: RemoteDownloadJob = {
+      jobId,
+      audioUrl,
+      status: 'downloading',
+      downloadedBytes: 0,
+      totalBytes: null,
+      startedAt: Date.now(),
+    };
+    downloadJobs.set(jobId, job);
+
+    void (async () => {
+      let savedFilePath = '';
+      try {
+        const dl = await downloadRemoteAudioSafely({
+          audioUrl,
+          uploadRoot: UPLOAD_ROOT,
+          fileNameHint,
+          onProgress: (downloadedBytes, totalBytes) => {
+            job.downloadedBytes = downloadedBytes;
+            job.totalBytes = totalBytes;
+          },
+        });
+        savedFilePath = dl.filePath;
+        job.downloadedBytes = dl.fileSize;
+        job.totalBytes = dl.fileSize;
+        job.status = 'probing';
+
+        const durationSeconds = await probeRemoteMediaAudioStream(dl.filePath);
+        const serverSessionId = crypto.randomUUID();
+        audioSessions.set(serverSessionId, {
+          id: serverSessionId,
+          filePath: dl.filePath,
+          originalName: dl.fileName,
+          mimeType: dl.mimeType,
+          durationSeconds,
+          createdAt: Date.now(),
+        });
+
+        const segments = buildSegmentPlan(
+          durationSeconds,
+          APP_CONFIG.SEGMENT_DURATION_SECONDS,
+          APP_CONFIG.SEGMENT_OVERLAP_SECONDS,
+        );
+
+        job.status = 'done';
+        job.finishedAt = Date.now();
+        job.result = {
+          serverSessionId,
+          durationSeconds,
+          segments,
+          fileName: dl.fileName,
+          fileSize: dl.fileSize,
+          mimeType: dl.mimeType,
+          models: {
+            transcription: APP_CONFIG.TRANSCRIPTION_MODEL,
+            summary: APP_CONFIG.SUMMARY_MODEL,
+            quiz: APP_CONFIG.QUIZ_MODEL,
+            criticalThinking: APP_CONFIG.CRITICAL_THINKING_MODEL,
+          },
+        };
+      } catch (err) {
+        if (savedFilePath) {
+          await fsp.unlink(savedFilePath).catch(() => {});
+        }
+        job.status = 'failed';
+        job.finishedAt = Date.now();
+        const { plainError } = toPlainErrorWithStatus(err, {
+          stage: '下載遠端音檔',
+          fileNameHint,
+        });
+        job.error = plainError;
+      }
+    })();
+
+    return res.status(202).json({ jobId });
+  });
+
+  // 1F. 查詢遠端音檔下載工作進度
+  app.get('/api/source/download/:jobId', (req, res) => {
+    const job = downloadJobs.get(req.params.jobId);
+    if (!job) {
+      return res.status(404).json({
+        error: mapErrorToPlainChinese({
+          status: 404,
+          code: 'SESSION_EXPIRED',
+          message: '下載工作紀錄不存在或已過期，請重新點擊「開始分析」。',
+          stage: '查詢下載進度',
+        }),
+      });
+    }
+    res.json({
+      jobId: job.jobId,
+      status: job.status,
+      downloadedBytes: job.downloadedBytes,
+      totalBytes: job.totalBytes,
+      elapsedMs: (job.finishedAt ?? Date.now()) - job.startedAt,
+      result: job.result,
+      error: job.error,
+    });
+  });
+
+  // 1G. 支援 HTTP Range 分塊串流回傳伺服器暫存音檔，讓瀏覽器安全寫入 IndexedDB 供離線播放與重跑
+  app.get('/api/audio/session/:serverSessionId/file', async (req, res) => {
+    const session = audioSessions.get(req.params.serverSessionId);
     if (!session) {
       return res.status(404).json({
         error: mapErrorToPlainChinese({
           status: 404,
           code: 'SESSION_EXPIRED',
-          message: '伺服器暫存音檔已清理，請重新上傳音檔以繼續未完成的片段。',
-          stage: `第 ${(segmentIndex ?? 0) + 1} 段轉錄`,
+          message: '伺服器暫存音檔不存在或已過期。',
+          stage: '取得暫存音檔',
         }),
       });
     }
 
+    const resolvedPath = path.resolve(session.filePath);
+    if (!resolvedPath.startsWith(UPLOAD_ROOT + path.sep)) {
+      return res.status(403).end();
+    }
+
+    let stat: fs.Stats;
+    try {
+      stat = await fsp.stat(resolvedPath);
+    } catch {
+      return res.status(404).json({
+        error: mapErrorToPlainChinese({
+          status: 404,
+          code: 'SESSION_EXPIRED',
+          message: '伺服器暫存音檔檔案遺失。',
+          stage: '取得暫存音檔',
+        }),
+      });
+    }
+
+    const fileSize = stat.size;
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Content-Type', session.mimeType || 'audio/mpeg');
+    res.setHeader('Cache-Control', 'no-store');
+
+    const rangeHeader = req.headers.range;
+    if (rangeHeader) {
+      const m = rangeHeader.match(/^bytes=(\d+)-(\d*)$/);
+      if (!m) {
+        return res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+      }
+      const start = Number.parseInt(m[1], 10);
+      const requestedEnd = m[2] ? Number.parseInt(m[2], 10) : fileSize - 1;
+      const end = Math.min(fileSize - 1, requestedEnd);
+      if (start < 0 || start >= fileSize || end < start) {
+        return res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+      }
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
+      res.setHeader('Content-Length', String(end - start + 1));
+      fs.createReadStream(resolvedPath, { start, end }).pipe(res);
+      return;
+    }
+
+    res.setHeader('Content-Length', String(fileSize));
+    fs.createReadStream(resolvedPath).pipe(res);
+  });
+
+  // 2. 逐段轉錄（背景工作 + 去重 + 15 分鐘總逾時，立即回傳 202 { jobId }；支援本機上傳音檔與 YouTube 連結）
+  app.post('/api/audio/transcribe-segment', async (req, res) => {
+    const { serverSessionId, segmentIndex, fetchStartSeconds, fetchEndSeconds, source, model } =
+      req.body || {};
     const startNum = Number(fetchStartSeconds);
     const endNum = Number(fetchEndSeconds);
     const segIdx = Number(segmentIndex);
+    const requestedModel = typeof model === 'string' && model.trim() ? model.trim() : undefined;
     const segmentRange = `第 ${segIdx + 1} 段（${secondsToHms(startNum)}–${secondsToHms(endNum)}）`;
-    const dedupKey = buildSegmentJobDedupKey(session.id, startNum, endNum);
 
-    // 去重：同一個 serverSessionId + 片段範圍若已有進行中的工作，直接回傳同一個 jobId
+    const isYoutubeSource = source?.type === 'youtube' && typeof source?.url === 'string';
+    let dedupKey = '';
+    let jobSessionKey = '';
+    let audioFilePath = '';
+    let fileNameHint = '';
+    let youtubeCanonicalUrl = '';
+
+    if (isYoutubeSource) {
+      const yt = parseYoutubeUrl(String(source.url));
+      if (!yt.ok) {
+        return res.status(400).json({
+          error: mapErrorToPlainChinese({
+            status: 400,
+            code: yt.isPlaylistOrChannel ? 'YOUTUBE_PLAYLIST_NOT_SUPPORTED' : 'INVALID_URL',
+            message: yt.reason,
+            stage: `第 ${segIdx + 1} 段轉錄`,
+          }),
+        });
+      }
+      youtubeCanonicalUrl = yt.canonicalUrl;
+      jobSessionKey = `yt:${yt.videoId}`;
+      dedupKey = `${buildSegmentJobDedupKey(jobSessionKey, startNum, endNum)}:${requestedModel || 'default'}`;
+      fileNameHint = `YouTube (${yt.videoId})`;
+    } else {
+      const sid = String(serverSessionId || '');
+      const session = audioSessions.get(sid);
+      if (!session) {
+        return res.status(404).json({
+          error: mapErrorToPlainChinese({
+            status: 404,
+            code: 'SESSION_EXPIRED',
+            message: '伺服器暫存音檔已清理，請重新上傳音檔以繼續未完成的片段。',
+            stage: `第 ${(segmentIndex ?? 0) + 1} 段轉錄`,
+          }),
+        });
+      }
+      jobSessionKey = session.id;
+      dedupKey = `${buildSegmentJobDedupKey(session.id, startNum, endNum)}:${requestedModel || 'default'}`;
+      audioFilePath = session.filePath;
+      fileNameHint = session.originalName;
+    }
+
+    // 去重：同一個來源 + 片段範圍 + 模型若已有進行中的工作，直接回傳同一個 jobId
     for (const existing of transcriptionJobs.values()) {
       if (existing.status === 'running' && existing.dedupKey === dedupKey) {
         return res.status(202).json({ jobId: existing.jobId });
@@ -445,7 +759,7 @@ async function startServer() {
     const job: TranscriptionJob = {
       jobId,
       dedupKey,
-      serverSessionId: session.id,
+      serverSessionId: jobSessionKey,
       segmentIndex: segIdx,
       status: 'running',
       startedAt: Date.now(),
@@ -462,14 +776,24 @@ async function startServer() {
     void (async () => {
       try {
         const result = await Promise.race([
-          transcribeSegmentWithFallbacks({
-            sourceFilePath: session.filePath,
-            tempDir: UPLOAD_ROOT,
-            fetchStartSeconds: startNum,
-            fetchEndSeconds: endNum,
-            segmentIndex: segIdx,
-            signal: jobController.signal,
-          }),
+          isYoutubeSource
+            ? transcribeYoutubeSegment({
+                youtubeUrl: youtubeCanonicalUrl,
+                fetchStartSeconds: startNum,
+                fetchEndSeconds: endNum,
+                segmentIndex: segIdx,
+                modelOverride: requestedModel,
+                signal: jobController.signal,
+              })
+            : transcribeSegmentWithFallbacks({
+                sourceFilePath: audioFilePath,
+                tempDir: UPLOAD_ROOT,
+                fetchStartSeconds: startNum,
+                fetchEndSeconds: endNum,
+                segmentIndex: segIdx,
+                modelOverride: requestedModel,
+                signal: jobController.signal,
+              }),
           new Promise<never>((_, reject) => {
             jobController.signal.addEventListener(
               'abort',
@@ -490,6 +814,7 @@ async function startServer() {
           utterances: result.utterances,
           didSubSplit: result.didSubSplit,
           durationMs,
+          modelUsed: result.modelUsed,
         };
       } catch (err) {
         job.status = 'failed';
@@ -501,13 +826,13 @@ async function startServer() {
             message: 'Segment transcription timeout after 15 minutes',
             stage: '轉錄',
             segmentRange,
-            fileNameHint: session.originalName,
+            fileNameHint,
           });
         } else {
           const { plainError } = toPlainErrorWithStatus(err, {
             stage: '轉錄',
             segmentRange,
-            fileNameHint: session.originalName,
+            fileNameHint,
           });
           job.error = plainError;
         }
@@ -550,6 +875,7 @@ async function startServer() {
         utterances: job.result.utterances,
         didSubSplit: job.result.didSubSplit,
         durationMs: job.result.durationMs,
+        modelUsed: job.result.modelUsed,
       });
     }
 
@@ -581,7 +907,7 @@ async function startServer() {
   // 4. 產生重點整理（支援兩階段長文摘要）
   app.post('/api/analyze/summary', async (req, res) => {
     try {
-      const { utterances, title } = req.body || {};
+      const { utterances, title, model } = req.body || {};
       if (!Array.isArray(utterances) || utterances.length === 0) {
         return res.status(400).json({
           error: mapErrorToPlainChinese({
@@ -591,7 +917,11 @@ async function startServer() {
           }),
         });
       }
-      const summary = await generateLectureSummary(utterances, String(title || '課堂錄音'));
+      const summary = await generateLectureSummary(
+        utterances,
+        String(title || '課堂錄音'),
+        typeof model === 'string' ? model : undefined,
+      );
       res.json({ summary });
     } catch (err) {
       sendPlainError(res, err, { stage: '產生重點整理' });
@@ -601,7 +931,7 @@ async function startServer() {
   // 5. 產生模擬考題與記憶卡
   app.post('/api/analyze/quiz', async (req, res) => {
     try {
-      const { utterances, summary, title, count, difficulty, wrongTopics } = req.body || {};
+      const { utterances, summary, title, count, difficulty, wrongTopics, model } = req.body || {};
       if (!Array.isArray(utterances) || utterances.length === 0) {
         return res.status(400).json({
           error: mapErrorToPlainChinese({
@@ -618,6 +948,7 @@ async function startServer() {
         count: Number(count) || 15,
         difficulty: difficulty || '進階',
         wrongTopics: Array.isArray(wrongTopics) ? wrongTopics : undefined,
+        modelOverride: typeof model === 'string' ? model : undefined,
       });
       res.json(result);
     } catch (err) {
@@ -644,7 +975,7 @@ async function startServer() {
   // 7. 產生批判性思考與蘇格拉底提問
   app.post('/api/analyze/critical', async (req, res) => {
     try {
-      const { utterances, title, summary } = req.body || {};
+      const { utterances, title, summary, model } = req.body || {};
       if (!Array.isArray(utterances) || utterances.length === 0) {
         return res.status(400).json({
           error: mapErrorToPlainChinese({
@@ -658,6 +989,7 @@ async function startServer() {
         utterances,
         String(title || '課堂錄音'),
         summary ?? null,
+        typeof model === 'string' ? model : undefined,
       );
       res.json({ criticalThinking });
     } catch (err) {

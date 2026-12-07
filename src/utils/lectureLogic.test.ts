@@ -3,26 +3,53 @@ import assert from 'node:assert/strict';
 import {
   buildAnalysisContext,
   buildHealthWarningMessage,
+  buildQuotaPauseInfo,
   buildSegmentJobDedupKey,
   buildSegmentPlan,
+  buildYoutubeWatchAtUrl,
   calculateQuizStats,
   calculateUploadChunks,
+  classifyQuotaError,
+  classifySourceUrl,
+  computeYoutubeQuotaSummary,
   countCompletedSegments,
+  detectAbsoluteYoutubeTimestamps,
   estimatePostAnalysisRemainingSeconds,
   estimateRemainingSeconds,
+  evaluateQuotaPauseState,
+  executeSegmentQueue,
   formatPostAnalysisEstimateZh,
   formatRemainingTimeZh,
+  formatTaiwanDateTimeZh,
+  formatTranscriptMarkdown,
+  formatTranscriptSrt,
+  formatTranscriptTxt,
   getAnalysisStaleness,
+  getNextPacificMidnightMs,
+  getTaiwanDateKey,
   gradeObjectiveQuestion,
   groupUtterancesByTopic,
   isAudioDurationMismatch,
+  isBlockedHostname,
   isExpiredByAge,
+  isPrivateOrReservedIp,
   mapErrorToPlainChinese,
   mergeSegmentTranscripts,
   normalizeSegmentUtterances,
+  normalizeYoutubeSegmentUtterances,
+  parseItunesDuration,
+  parsePodcastRssXml,
+  parseYoutubeUrl,
   secondsToHms,
+  shouldWarnBeforeQuotaResume,
   splitSegmentIntoSubRanges,
 } from './lectureLogic';
+import {
+  HtmlAudioController,
+  YouTubeController,
+  type AudioElementLike,
+  type YouTubePlayerLike,
+} from './playerController';
 import type {
   LectureSession,
   QuizQuestion,
@@ -184,7 +211,7 @@ test('mapErrorToPlainChinese produces 3-part readable Traditional Chinese error 
     stage: '轉錄',
     segmentRange: '第 4 段（00:30:00–00:40:00）',
   });
-  assert.equal(err.code, 'RATE_LIMIT_429');
+  assert.equal(err.code, 'QUOTA_UNKNOWN');
   assert.ok(err.whatHappened.includes('第 4 段'));
   assert.ok(err.possibleCause.length > 5);
   assert.ok(err.suggestedAction.includes('重試'));
@@ -426,3 +453,469 @@ test('ENOENT / FFMPEG_MISSING error mapping and health warning message work accu
   assert.ok(warn.message.includes('ffmpeg'));
   assert.ok(warn.message.includes('GEMINI_API_KEY'));
 });
+
+test('classifySourceUrl and parseYoutubeUrl identify direct audio, Apple Podcasts, YouTube single videos, and reject playlists/channels/Spotify/private IPs', () => {
+  const direct = classifySourceUrl('https://cdn.example.edu/lectures/week1.mp3?token=1');
+  assert.equal(direct.kind, 'direct_audio');
+
+  const apple = classifySourceUrl('https://podcasts.apple.com/tw/podcast/sample-show/id123456789?i=100060000');
+  assert.equal(apple.kind, 'apple_podcasts');
+  if (apple.kind === 'apple_podcasts') {
+    assert.equal(apple.podcastId, '123456789');
+    assert.equal(apple.episodeId, '100060000');
+  }
+
+  const spotify = classifySourceUrl('https://open.spotify.com/episode/5abc');
+  assert.equal(spotify.kind, 'unsupported');
+
+  const ytWatch = parseYoutubeUrl('https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s');
+  assert.equal(ytWatch.ok, true);
+  if (ytWatch.ok) {
+    assert.equal(ytWatch.videoId, 'dQw4w9WgXcQ');
+    assert.equal(ytWatch.canonicalUrl, 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+  }
+
+  const ytShort = parseYoutubeUrl('https://youtu.be/dQw4w9WgXcQ');
+  assert.equal(ytShort.ok, true);
+  const ytLive = parseYoutubeUrl('https://www.youtube.com/live/dQw4w9WgXcQ?si=xyz');
+  assert.equal(ytLive.ok, true);
+  const ytShorts = parseYoutubeUrl('https://youtube.com/shorts/dQw4w9WgXcQ');
+  assert.equal(ytShorts.ok, true);
+
+  const ytPlaylist = classifySourceUrl('https://www.youtube.com/playlist?list=PL123456');
+  assert.equal(ytPlaylist.kind, 'unsupported');
+  if (ytPlaylist.kind === 'unsupported') {
+    assert.equal(ytPlaylist.reason, '請貼單一影片連結');
+  }
+
+  const ytChannel = classifySourceUrl('https://www.youtube.com/@SomeChannel');
+  assert.equal(ytChannel.kind, 'unsupported');
+  if (ytChannel.kind === 'unsupported') {
+    assert.equal(ytChannel.reason, '請貼單一影片連結');
+  }
+
+  assert.equal(classifySourceUrl('ftp://example.com/a.mp3').kind, 'invalid_url');
+  assert.equal(classifySourceUrl('http://127.0.0.1/audio.mp3').kind, 'blocked_private');
+  assert.equal(classifySourceUrl('http://169.254.169.254/latest/meta-data/').kind, 'blocked_private');
+  assert.equal(buildYoutubeWatchAtUrl('dQw4w9WgXcQ', 125.9), 'https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=125s');
+});
+
+test('isPrivateOrReservedIp blocks IPv4 private/reserved, IPv6 loopback/ULA/link-local, IPv4-mapped IPv6, and allows public IPs', () => {
+  const blocked = [
+    '127.0.0.1',
+    '10.0.0.5',
+    '172.16.4.2',
+    '192.168.1.10',
+    '169.254.169.254',
+    '100.64.0.1',
+    '0.0.0.0',
+    '::1',
+    '::',
+    'fc00::1',
+    'fd12:3456:789a::1',
+    'fe80::1',
+    '::ffff:127.0.0.1',
+    '::ffff:10.0.0.1',
+    '::ffff:169.254.169.254',
+  ];
+  for (const ip of blocked) {
+    assert.equal(isPrivateOrReservedIp(ip), true, `Expected ${ip} to be blocked`);
+  }
+
+  assert.equal(isBlockedHostname('localhost'), true);
+  assert.equal(isBlockedHostname('metadata.google.internal'), true);
+
+  const allowed = ['8.8.8.8', '1.1.1.1', '142.250.190.46', '2606:4700:4700::1111'];
+  for (const ip of allowed) {
+    assert.equal(isPrivateOrReservedIp(ip), false, `Expected ${ip} to be allowed`);
+  }
+});
+
+test('parseItunesDuration and parsePodcastRssXml handle formats, CDATA, XML entities, and missing enclosures', () => {
+  assert.equal(parseItunesDuration('1:02:03'), 3723);
+  assert.equal(parseItunesDuration('3723'), 3723);
+  assert.equal(parseItunesDuration('62:03'), 3723);
+  assert.equal(parseItunesDuration('bad'), undefined);
+
+  const sampleXml = `<?xml version="1.0" encoding="UTF-8"?>
+  <rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+    <channel>
+      <title><![CDATA[台灣科學Podcast]]></title>
+      <item>
+        <title>EP1 &amp; 導論</title>
+        <pubDate>Mon, 01 Dec 2025 10:00:00 GMT</pubDate>
+        <itunes:duration>1:02:03</itunes:duration>
+        <enclosure url="https://cdn.example.com/ep1.mp3" length="12345678" type="audio/mpeg" />
+      </item>
+      <item>
+        <title>EP2 無音訊附件</title>
+      </item>
+      <item>
+        <title>EP3 相對路徑</title>
+        <itunes:duration>62:03</itunes:duration>
+        <enclosure url="/audio/ep3.m4a" type="audio/mp4" />
+      </item>
+    </channel>
+  </rss>`;
+
+  const parsed = parsePodcastRssXml(sampleXml, 'https://podcast.example.com/feed.xml');
+  assert.equal(parsed.feedTitle, '台灣科學Podcast');
+  assert.equal(parsed.episodes.length, 2);
+  assert.equal(parsed.episodes[0].title, 'EP1 & 導論');
+  assert.equal(parsed.episodes[0].durationSeconds, 3723);
+  assert.equal(parsed.episodes[0].sizeBytes, 12345678);
+  assert.equal(parsed.episodes[1].audioUrl, 'https://podcast.example.com/audio/ep3.m4a');
+  assert.equal(parsed.episodes[1].durationSeconds, 3723);
+
+  assert.throws(
+    () => parsePodcastRssXml('<rss><channel><title>Empty</title></channel></rss>', 'https://example.com/rss'),
+    /NO_AUDIO_ENCLOSURE/,
+  );
+  assert.throws(
+    () => parsePodcastRssXml('<html><body>Login</body></html>', 'https://example.com'),
+    /RSS_PARSE_ERROR/,
+  );
+});
+
+test('YouTube timestamp safeguard distinguishes absolute vs relative model timestamps', () => {
+  // 段落在 600–1200 秒，若模型誤回傳 605, 720, 1180 -> 判斷為絕對時間並扣除 600
+  assert.equal(detectAbsoluteYoutubeTimestamps([605, 720, 1180], 585, 1215), true);
+  // 若模型正確回傳相對時間 5, 120, 580 -> 不扣減，直接加上 fetchStartSeconds
+  assert.equal(detectAbsoluteYoutubeTimestamps([5, 120, 580], 585, 1215), false);
+
+  const absNormalized = normalizeYoutubeSegmentUtterances(
+    [
+      { startSeconds: 610, speaker: '講者', topic: '中段', text: '絕對時間第一句' },
+      { startSeconds: 900, speaker: '講者', topic: '中段', text: '絕對時間第二句' },
+    ],
+    585,
+    1215,
+    1,
+  );
+  assert.equal(absNormalized[0].startSeconds, 610);
+  assert.equal(absNormalized[1].startSeconds, 900);
+
+  const relNormalized = normalizeYoutubeSegmentUtterances(
+    [
+      { startSeconds: 25, speaker: '講者', topic: '中段', text: '相對時間第一句' },
+      { startSeconds: 315, speaker: '講者', topic: '中段', text: '相對時間第二句' },
+    ],
+    585,
+    1215,
+    1,
+  );
+  assert.equal(relNormalized[0].startSeconds, 610);
+  assert.equal(relNormalized[1].startSeconds, 900);
+});
+
+test('Taiwan quota date key resets at Asia/Taipei 00:00 and transcript exports include source URL', () => {
+  // 2026-01-10 15:59 UTC = 2026-01-10 23:59 台灣時間
+  const beforeMidnightTw = Date.UTC(2026, 0, 10, 15, 59, 0);
+  // 2026-01-10 16:01 UTC = 2026-01-11 00:01 台灣時間
+  const afterMidnightTw = Date.UTC(2026, 0, 10, 16, 1, 0);
+  assert.equal(getTaiwanDateKey(beforeMidnightTw), '2026-01-10');
+  assert.equal(getTaiwanDateKey(afterMidnightTw), '2026-01-11');
+
+  const quota = computeYoutubeQuotaSummary(7 * 3600, 5400);
+  assert.equal(quota.exceedsAfterVideo, true);
+  assert.equal(quota.videoDurationText, '1 小時 30 分');
+
+  const sampleSession: Pick<LectureSession, 'title' | 'durationSeconds' | 'source' | 'transcript'> = {
+    title: '深度學習公開課',
+    durationSeconds: 120,
+    source: {
+      type: 'youtube',
+      url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      videoId: 'dQw4w9WgXcQ',
+      channelTitle: 'AI 學院',
+      episodeTitle: '深度學習公開課',
+    },
+    transcript: [
+      { id: 'u1', segmentIndex: 0, startSeconds: 12, speaker: '講者', topic: '開場', text: '歡迎來到課程' },
+    ],
+  };
+
+  assert.ok(formatTranscriptTxt(sampleSession).includes('https://www.youtube.com/watch?v=dQw4w9WgXcQ'));
+  assert.ok(formatTranscriptMarkdown(sampleSession).includes('https://www.youtube.com/watch?v=dQw4w9WgXcQ'));
+  const srt = formatTranscriptSrt(sampleSession);
+  assert.ok(srt.includes('https://www.youtube.com/watch?v=dQw4w9WgXcQ'));
+  assert.ok(srt.includes('00:00:12,000 -->'));
+});
+
+test('HtmlAudioController and YouTubeController implement PlayerController seek and onTimeUpdate', async () => {
+  // 1. HtmlAudioController with fake AudioElementLike
+  const listeners = new Map<string, Set<() => void>>();
+  const fakeAudio: AudioElementLike = {
+    currentTime: 0,
+    playbackRate: 1,
+    duration: 300,
+    paused: true,
+    play() {
+      this.paused = false;
+      listeners.get('play')?.forEach((fn) => fn());
+    },
+    pause() {
+      this.paused = true;
+      listeners.get('pause')?.forEach((fn) => fn());
+    },
+    addEventListener(type, listener) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type)!.add(listener);
+    },
+    removeEventListener(type, listener) {
+      listeners.get(type)?.delete(listener);
+    },
+  };
+
+  const audioCtrl = new HtmlAudioController(fakeAudio);
+  const audioUpdates: number[] = [];
+  const unsubAudio = audioCtrl.onTimeUpdate((s) => audioUpdates.push(s));
+  audioCtrl.seek(45);
+  assert.equal(fakeAudio.currentTime, 45);
+  assert.equal(audioCtrl.getCurrentTime(), 45);
+  fakeAudio.currentTime = 52;
+  listeners.get('timeupdate')?.forEach((fn) => fn());
+  assert.deepEqual(audioUpdates, [45, 52]);
+  unsubAudio();
+  audioCtrl.destroy();
+
+  // 2. YouTubeController with fake YT Player + polling
+  let ytTime = 0;
+  let seekedTo = -1;
+  let rateSet = 1;
+  const fakeYt: YouTubePlayerLike = {
+    seekTo(sec) {
+      seekedTo = sec;
+      ytTime = sec;
+    },
+    playVideo() {},
+    pauseVideo() {},
+    getCurrentTime() {
+      return ytTime;
+    },
+    setPlaybackRate(r) {
+      rateSet = r;
+    },
+    getAvailablePlaybackRates() {
+      return [0.5, 1, 1.5, 2];
+    },
+    getDuration() {
+      return 1800;
+    },
+  };
+
+  const ytCtrl = new YouTubeController(fakeYt, { pollIntervalMs: 50 });
+  const ytUpdates: number[] = [];
+  const unsubYt = ytCtrl.onTimeUpdate((s) => ytUpdates.push(s));
+  ytCtrl.seek(120);
+  assert.equal(seekedTo, 120);
+  assert.equal(ytCtrl.getCurrentTime(), 120);
+  ytCtrl.setRate(1.5);
+  assert.equal(rateSet, 1.5);
+
+  ytTime = 123;
+  await new Promise((r) => setTimeout(r, 80));
+  assert.ok(ytUpdates.includes(120));
+  assert.ok(ytUpdates.includes(123));
+  unsubYt();
+  ytCtrl.destroy();
+});
+
+test('classifyQuotaError classifies QuotaFailure, RetryInfo, plain text, spend cap, and unknown 429 fixtures accurately', () => {
+  // 1. QuotaFailure.violations[].quotaId (per_day)
+  const errPerDay = {
+    status: 429,
+    message: 'Quota exceeded for quota metric Generate Requests Per Day',
+    details: [
+      {
+        '@type': 'type.googleapis.com/google.rpc.QuotaFailure',
+        violations: [
+          {
+            quotaId: 'GenerateRequestsPerDayPerProjectPerModel-FreeTier',
+            quotaMetric: 'generativelanguage.googleapis.com/generate_content_free_tier_requests',
+          },
+        ],
+      },
+    ],
+  };
+  const c1 = classifyQuotaError(errPerDay);
+  assert.ok(c1);
+  assert.equal(c1.kind, 'per_day');
+  assert.equal(c1.quotaId, 'GenerateRequestsPerDayPerProjectPerModel-FreeTier');
+
+  // 2. RetryInfo.retryDelay: '37s' (< 120s -> per_minute)
+  const errRetryInfo = {
+    status: 429,
+    message: 'RESOURCE_EXHAUSTED',
+    details: [
+      {
+        '@type': 'type.googleapis.com/google.rpc.RetryInfo',
+        retryDelay: '37s',
+      },
+    ],
+  };
+  const c2 = classifyQuotaError(errRetryInfo);
+  assert.ok(c2);
+  assert.equal(c2.kind, 'per_minute');
+  assert.equal(c2.retryAfterSeconds, 37);
+
+  // 3. Plain text message without details (per_minute)
+  const errPlainPerMinute = {
+    status: 429,
+    message: 'Rate limit exceeded: too many tokens per minute (TPM).',
+  };
+  const c3 = classifyQuotaError(errPlainPerMinute);
+  assert.ok(c3);
+  assert.equal(c3.kind, 'per_minute');
+
+  // 4. Spend cap message (spend_cap)
+  const errSpendCap = {
+    status: 429,
+    message: 'Project billing spend cap has been reached. Please adjust your budget.',
+  };
+  const c4 = classifyQuotaError(errSpendCap);
+  assert.ok(c4);
+  assert.equal(c4.kind, 'spend_cap');
+
+  // 5. Unknown 429 with no kind clues (unknown_quota)
+  const errUnknown429 = {
+    status: 429,
+    message: 'RESOURCE_EXHAUSTED',
+  };
+  const c5 = classifyQuotaError(errUnknown429);
+  assert.ok(c5);
+  assert.equal(c5.kind, 'unknown_quota');
+
+  // Non-quota 500 error -> null
+  assert.equal(classifyQuotaError({ status: 500, message: 'Internal Server Error' }), null);
+});
+
+test('getNextPacificMidnightMs converts DST winter (PST -> 16:00) and summer (PDT -> 15:00) to Taiwan time accurately', () => {
+  // Winter (2026-12-08 10:00 UTC = 2026-12-08 02:00 PST in LA):
+  // Next Pacific midnight is 2026-12-09 00:00 PST = 2026-12-09 08:00 UTC = 2026-12-09 16:00 Asia/Taipei
+  const winterUtc = Date.UTC(2026, 11, 8, 10, 0, 0);
+  const nextWinterMidnight = getNextPacificMidnightMs(winterUtc);
+  assert.equal(formatTaiwanDateTimeZh(nextWinterMidnight), '2026/12/09 16:00');
+
+  // Summer (2026-07-01 10:00 UTC = 2026-07-01 03:00 PDT in LA):
+  // Next Pacific midnight is 2026-07-02 00:00 PDT = 2026-07-02 07:00 UTC = 2026-07-02 15:00 Asia/Taipei
+  const summerUtc = Date.UTC(2026, 6, 1, 10, 0, 0);
+  const nextSummerMidnight = getNextPacificMidnightMs(summerUtc);
+  assert.equal(formatTaiwanDateTimeZh(nextSummerMidnight), '2026/07/02 15:00');
+
+  // Boundary crossing right around LA midnight on 2026-12-08:
+  // 2026-12-08 07:59:00 UTC = 2026-12-07 23:59 PST -> next midnight is 2026-12-08 00:00 PST (= 2026/12/08 16:00 TW)
+  const beforeLaMidnight = Date.UTC(2026, 11, 8, 7, 59, 0);
+  assert.equal(formatTaiwanDateTimeZh(getNextPacificMidnightMs(beforeLaMidnight)), '2026/12/08 16:00');
+
+  // 2026-12-08 08:01:00 UTC = 2026-12-08 00:01 PST -> next midnight is 2026-12-09 00:00 PST (= 2026/12/09 16:00 TW)
+  const afterLaMidnight = Date.UTC(2026, 11, 8, 8, 1, 0);
+  assert.equal(formatTaiwanDateTimeZh(getNextPacificMidnightMs(afterLaMidnight)), '2026/12/09 16:00');
+});
+
+test('executeSegmentQueue halts immediately on QUOTA_PER_DAY, preserves done segments, and keeps failing/later segments pending', async () => {
+  const segments = buildSegmentPlan(3600, 600, 15); // 6 segments (0..5)
+  assert.equal(segments.length, 6);
+
+  const calledIndices: number[] = [];
+  const result = await executeSegmentQueue(
+    segments,
+    [0, 1, 2, 3, 4, 5],
+    {
+      async transcribeSegment(seg) {
+        calledIndices.push(seg.index);
+        if (seg.index === 3) {
+          throw new Error('DAILY_QUOTA_HIT');
+        }
+        return {
+          durationMs: 1200,
+          modelUsed: 'gemini-4-hydrogen',
+          utterances: [
+            {
+              id: `u-${seg.index}`,
+              startSeconds: seg.startSeconds + 10,
+              speaker: '老師',
+              text: `第 ${seg.index + 1} 段逐字稿內容`,
+              topic: '主題',
+              segmentIndex: seg.index,
+            },
+          ],
+        };
+      },
+    },
+    (err, idx) => {
+      if ((err as Error).message === 'DAILY_QUOTA_HIT') {
+        return mapErrorToPlainChinese({
+          status: 429,
+          code: 'QUOTA_PER_DAY',
+          message: 'GenerateRequestsPerDayPerProjectPerModel-FreeTier',
+          stage: '轉錄',
+          segmentRange: `第 ${idx + 1} 段`,
+        });
+      }
+      return mapErrorToPlainChinese({ message: (err as Error).message });
+    },
+  );
+
+  // 只呼叫到第 4 段（index 3），第 5、6 段絕不被呼叫
+  assert.deepEqual(calledIndices, [0, 1, 2, 3]);
+  assert.ok(result.pausedQuota);
+  assert.equal(result.pausedQuota.kind, 'per_day');
+  assert.equal(result.pausedQuota.failedSegmentIndex, 3);
+
+  // 前 3 段為 done，第 4 段與之後全部保持 pending（而非 failed）
+  assert.equal(result.segments[0].status, 'done');
+  assert.equal(result.segments[1].status, 'done');
+  assert.equal(result.segments[2].status, 'done');
+  assert.equal(result.segments[3].status, 'pending');
+  assert.equal(result.segments[4].status, 'pending');
+  assert.equal(result.segments[5].status, 'pending');
+  assert.equal(result.transcript.length, 3);
+});
+
+test('evaluateQuotaPauseState and shouldWarnBeforeQuotaResume handle pre-recovery warning and post-recovery resumption', () => {
+  const pausedAt = Date.UTC(2026, 11, 8, 10, 0, 0);
+  const plainPerDay = mapErrorToPlainChinese({
+    status: 429,
+    code: 'QUOTA_PER_DAY',
+    message: 'PerDay quota exhausted',
+    nowMs: pausedAt,
+  });
+  const pauseInfo = buildQuotaPauseInfo(plainPerDay, 'transcribing', pausedAt);
+  assert.equal(pauseInfo.kind, 'per_day');
+  assert.ok(typeof pauseInfo.resumeAtMs === 'number');
+
+  // 恢復時間前 1 小時：不可無警告繼續，應顯示事前提醒
+  const beforeRecovery = pauseInfo.resumeAtMs! - 3600_000;
+  const evalBefore = evaluateQuotaPauseState(pauseInfo, beforeRecovery);
+  assert.equal(evalBefore.isPaused, true);
+  assert.equal(evalBefore.isRecoveryTimeReached, false);
+  assert.equal(evalBefore.canResumeWithoutWarning, false);
+
+  const preflightBefore = shouldWarnBeforeQuotaResume(
+    {
+      quotaPause: pauseInfo,
+      lastPerDayQuotaPause: { since: pauseInfo.since, resumeAtMs: pauseInfo.resumeAtMs },
+    },
+    beforeRecovery,
+  );
+  assert.equal(preflightBefore.shouldWarn, true);
+
+  // 跨過恢復時間後（隔天）：顯示額度應已恢復，且不再顯示事前提醒
+  const afterRecovery = pauseInfo.resumeAtMs! + 60_000;
+  const evalAfter = evaluateQuotaPauseState(pauseInfo, afterRecovery);
+  assert.equal(evalAfter.isPaused, true);
+  assert.equal(evalAfter.isRecoveryTimeReached, true);
+  assert.equal(evalAfter.canResumeWithoutWarning, true);
+
+  const preflightAfter = shouldWarnBeforeQuotaResume(
+    {
+      quotaPause: pauseInfo,
+      lastPerDayQuotaPause: { since: pauseInfo.since, resumeAtMs: pauseInfo.resumeAtMs },
+    },
+    afterRecovery,
+  );
+  assert.equal(preflightAfter.shouldWarn, false);
+});
+
+

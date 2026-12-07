@@ -1,5 +1,5 @@
 import type { LectureSession } from '../types/lecture';
-import { groupUtterancesByTopic, secondsToHms } from '../utils/lectureLogic';
+import { formatLectureSourceLabel, groupUtterancesByTopic, secondsToHms } from '../utils/lectureLogic';
 
 export type PdfExportScope = 'all' | 'transcript' | 'summary' | 'quiz' | 'critical';
 
@@ -21,9 +21,14 @@ export function PrintableReport({ session, scope }: PrintableReportProps) {
       <header className="border-b-2 border-slate-900 pb-4">
         <h1 className="text-2xl font-bold">{session.title}</h1>
         <p className="text-xs text-slate-600 mt-1">
-          音檔：{session.fileName} · 時長：{secondsToHms(session.durationSeconds)} · 匯出時間：
+          來源：{formatLectureSourceLabel(session.source, session.title)} · 檔案／名稱：{session.fileName} · 時長：{secondsToHms(session.durationSeconds)} · 匯出時間：
           {new Date().toLocaleString('zh-TW', { hour12: false })}
         </p>
+        {session.source?.url && (
+          <p className="text-xs text-slate-600 mt-0.5 break-all">
+            原始連結：{session.source.url}
+          </p>
+        )}
       </header>
 
       {showSummary && session.summary && (

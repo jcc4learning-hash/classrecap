@@ -55,6 +55,39 @@ export const APP_CONFIG = {
   /** 考題與批判性思考分析使用的逐字稿與重點組合上限字元數 */
   ANALYSIS_CONTEXT_MAX_CHARS: 200_000,
 
+  /** 遠端連結下載單檔大小上限（1 GB，可依需求調整） */
+  REMOTE_AUDIO_MAX_BYTES: 1024 * 1024 * 1024,
+
+  /** 遠端下載總逾時時間（毫秒，20 分鐘） */
+  REMOTE_DOWNLOAD_TIMEOUT_MS: 20 * 60 * 1000,
+
+  /** 遠端下載無進展逾時時間（毫秒，60 秒無資料即中止） */
+  REMOTE_DOWNLOAD_STALL_MS: 60 * 1000,
+
+  /** 遠端網址與轉址最多允許轉址次數 */
+  REMOTE_MAX_REDIRECTS: 5,
+
+  /** 測試模式僅處理前 5 分鐘秒數 */
+  TEST_MODE_DURATION_SECONDS: 300,
+
+  /** YouTube 免費方案每日處理上限參考秒數（8 小時） */
+  YOUTUBE_FREE_DAILY_LIMIT_SECONDS: 8 * 3600,
+
   /** 支援上傳的音訊副檔名 */
   SUPPORTED_EXTENSIONS: ['mp3', 'm4a', 'wav', 'aac', 'ogg', 'flac'] as const,
 } as const;
+
+export interface ModelPreset {
+  id: string;
+  label: string;
+}
+
+/**
+ * 可換用的 Gemini 模型清單（供額度用完時於暫停卡片切換，使用者可自行在此新增或於介面輸入其他模型名稱）
+ */
+export const MODEL_PRESETS: readonly ModelPreset[] = [
+  { id: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen（目前預設・標準均衡）' },
+  { id: 'gemini-3.1-flash-lite', label: 'gemini-3.1-flash-lite（輕量快速）' },
+  { id: 'gemini-3.5-transcribe', label: 'gemini-3.5-transcribe（語音轉錄專用）' },
+] as const;
+

@@ -1,3 +1,12 @@
+export type QuotaErrorKind = 'per_minute' | 'per_day' | 'spend_cap' | 'unknown_quota';
+
+export interface PlainErrorQuotaInfo {
+  kind: QuotaErrorKind;
+  retryAfterSeconds?: number;
+  resumeAtMs?: number;
+  quotaId?: string;
+}
+
 export interface PlainErrorDetail {
   whatHappened: string;
   possibleCause: string;
@@ -6,6 +15,7 @@ export interface PlainErrorDetail {
   timestamp: string;
   segmentRange?: string;
   rawMessage?: string;
+  quota?: PlainErrorQuotaInfo;
 }
 
 export interface TranscriptUtterance {
@@ -27,6 +37,7 @@ export interface SegmentTask {
   fetchEndSeconds: number;
   status: SegmentStatus;
   durationMs?: number;
+  modelUsed?: string;
   error?: PlainErrorDetail;
   utterances: TranscriptUtterance[];
 }
@@ -173,14 +184,65 @@ export type SessionStatus =
   | 'summarizing'
   | 'quizzing'
   | 'critical'
+  | 'paused_quota'
   | 'completed'
   | 'partial_failed'
   | 'failed';
+
+export interface QuotaPauseInfo {
+  kind: QuotaErrorKind;
+  since: number;
+  resumeAtMs?: number;
+  reason: string;
+  pausedStage?: 'transcribing' | 'summarizing' | 'quizzing' | 'critical';
+  error?: PlainErrorDetail;
+}
 
 export interface AnalysisBasis {
   summaryCompletedSegments?: number;
   quizCompletedSegments?: number;
   criticalThinkingCompletedSegments?: number;
+}
+
+export interface LectureSource {
+  type: 'upload' | 'podcast_url' | 'youtube';
+  url?: string;
+  feedTitle?: string;
+  episodeTitle?: string;
+  publishedAt?: string;
+  videoId?: string;
+  channelTitle?: string;
+  thumbnailUrl?: string;
+  embedDisabled?: boolean;
+}
+
+export interface ResolvedEpisode {
+  id: string;
+  title: string;
+  audioUrl: string;
+  publishedAt?: string;
+  durationSeconds?: number;
+  sizeBytes?: number;
+  mimeType?: string;
+}
+
+export interface ResolvedSourceResult {
+  kind: 'direct_audio' | 'rss' | 'apple_podcasts' | 'youtube' | 'unsupported';
+  title: string;
+  sourceHost: string;
+  feedTitle?: string;
+  episodes?: ResolvedEpisode[];
+  audioUrl?: string;
+  durationSeconds?: number;
+  sizeBytes?: number;
+  mimeType?: string;
+  videoId?: string;
+  channelTitle?: string;
+  thumbnailUrl?: string;
+  canonicalUrl?: string;
+  unsupportedReason?: string;
+  unsupportedSuggestion?: string;
+  selectedEpisodeId?: string;
 }
 
 export interface LectureSession {
@@ -193,6 +255,8 @@ export interface LectureSession {
   createdAt: number;
   updatedAt: number;
   serverSessionId?: string;
+  source?: LectureSource;
+  testModeOnlyFirst5Min?: boolean;
   processingStrategy: string;
   status: SessionStatus;
   stageLabel: string;
@@ -203,6 +267,12 @@ export interface LectureSession {
   quiz?: QuizState;
   criticalThinking?: CriticalThinkingData;
   analysisBasis?: AnalysisBasis;
+  quotaPause?: QuotaPauseInfo;
+  lastPerDayQuotaPause?: {
+    since: number;
+    resumeAtMs?: number;
+  };
+  modelOverride?: string;
   error?: PlainErrorDetail;
   isDemo?: boolean;
 }

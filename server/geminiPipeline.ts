@@ -2,6 +2,7 @@ import {
   GoogleGenAI,
   HarmBlockThreshold,
   HarmCategory,
+  MediaResolution,
   ThinkingLevel,
   Type,
   type GenerateContentResponse,
@@ -23,11 +24,65 @@ import type {
 } from '../src/types/lecture.ts';
 import {
   buildAnalysisContext,
+  classifyQuotaError,
+  extractQuotaClues,
   normalizeSegmentUtterances,
+  normalizeYoutubeSegmentUtterances,
+  parseYoutubeUrl,
+  quotaKindToErrorCode,
   secondsToHms,
   splitSegmentIntoSubRanges,
+  type QuotaClassification,
   type RawModelUtterance,
 } from '../src/utils/lectureLogic.ts';
+
+function sanitizeModelOverride(rawModel: unknown, fallback: string): string {
+  if (typeof rawModel !== 'string') return fallback;
+  const trimmed = rawModel.trim().replace(/^models\//i, '');
+  if (!/^[a-zA-Z0-9._-]{3,80}$/.test(trimmed)) return fallback;
+  return trimmed;
+}
+
+type EnrichedQuotaError = Error & {
+  status?: number;
+  code?: string;
+  details?: unknown;
+  quotaClassification?: QuotaClassification;
+  preservedRawMessage?: string;
+};
+
+function enrichAndLogQuotaError(err: unknown): EnrichedQuotaError | null {
+  const classified = classifyQuotaError(err);
+  if (!classified) return null;
+
+  const clues = extractQuotaClues(err);
+  const logPayload = {
+    kind: classified.kind,
+    code: quotaKindToErrorCode(classified.kind),
+    status: clues.statusNumber ?? clues.statusString ?? 429,
+    message: clues.message,
+    quotaIds: clues.quotaIds,
+    retryAfterSeconds: clues.retryAfterSeconds,
+    details: clues.details,
+  };
+  console.error('[gemini-429-quota]', JSON.stringify(logPayload));
+
+  const baseErr =
+    err instanceof Error
+      ? (err as EnrichedQuotaError)
+      : (new Error(clues.message || String(err)) as EnrichedQuotaError);
+  baseErr.status = 429;
+  baseErr.code = quotaKindToErrorCode(classified.kind);
+  baseErr.details = clues.details;
+  baseErr.quotaClassification = classified;
+  baseErr.preservedRawMessage = JSON.stringify({
+    status: clues.statusNumber ?? clues.statusString ?? 429,
+    code: baseErr.code,
+    message: clues.message,
+    details: clues.details,
+  });
+  return baseErr;
+}
 
 function getAiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -157,6 +212,40 @@ export async function withTimeoutAndRetry<T>(
       if (externalSignal?.aborted) {
         throw new Error('Request timeout aborted');
       }
+
+      const enrichedQuota = enrichAndLogQuotaError(err);
+      if (enrichedQuota && enrichedQuota.quotaClassification) {
+        const q = enrichedQuota.quotaClassification;
+        // per_day / spend_cap：立刻停止重試並丟出對應錯誤，不要等待
+        if (q.kind === 'per_day' || q.kind === 'spend_cap') {
+          throw enrichedQuota;
+        }
+        // unknown_quota：沿用退避，但最多重試 2 次
+        if (q.kind === 'unknown_quota') {
+          if (attempt >= 2) {
+            throw enrichedQuota;
+          }
+          const expDelay = Math.min(60_000, 15_000 * Math.pow(2, attempt));
+          const jitter = Math.floor(Math.random() * 2_000);
+          await sleep(expDelay + jitter, externalSignal);
+          continue;
+        }
+        // per_minute：每個請求 429 重試上限維持 5 次；若有 RetryInfo.retryDelay 則等待該秒數 + 1~3 秒隨機抖動
+        const max429Retries = Math.min(maxRetries, 5);
+        if (attempt >= max429Retries) {
+          throw enrichedQuota;
+        }
+        if (typeof q.retryAfterSeconds === 'number' && q.retryAfterSeconds > 0) {
+          const jitterMs = 1_000 + Math.floor(Math.random() * 2_001);
+          await sleep(q.retryAfterSeconds * 1000 + jitterMs, externalSignal);
+        } else {
+          const expDelay = Math.min(60_000, 15_000 * Math.pow(2, attempt));
+          const jitter = Math.floor(Math.random() * 2_000);
+          await sleep(expDelay + jitter, externalSignal);
+        }
+        continue;
+      }
+
       if (attempt >= maxRetries || !isRetryableError(err)) {
         throw err;
       }
@@ -308,6 +397,65 @@ export async function probeAudioDuration(filePath: string): Promise<number> {
   return Math.ceil(parsed);
 }
 
+/**
+ * 檢查遠端下載的檔案是否真的是有效的音訊／影片檔，並回傳秒數
+ */
+export async function probeRemoteMediaAudioStream(filePath: string): Promise<number> {
+  let stdout = '';
+  try {
+    const res = await runProcess(resolvedFfprobeBin, [
+      '-v',
+      'error',
+      '-show_entries',
+      'format=duration:stream=codec_type',
+      '-of',
+      'json',
+      filePath,
+    ]);
+    stdout = res.stdout;
+  } catch (err) {
+    const anyErr = err as Error & { code?: string };
+    if (anyErr.code === 'FFMPEG_MISSING') throw err;
+    const notAudio = new Error('NOT_AUDIO_FILE: Downloaded content is not a valid audio or video file') as Error & {
+      code?: string;
+      status?: number;
+    };
+    notAudio.code = 'NOT_AUDIO_FILE';
+    notAudio.status = 400;
+    throw notAudio;
+  }
+
+  try {
+    const parsed = JSON.parse(stdout) as {
+      format?: { duration?: string | number };
+      streams?: Array<{ codec_type?: string }>;
+    };
+    const hasMediaStream = (parsed.streams || []).some(
+      (s) => s.codec_type === 'audio' || s.codec_type === 'video',
+    );
+    const dur = Number.parseFloat(String(parsed.format?.duration ?? ''));
+    if (!hasMediaStream || !Number.isFinite(dur) || dur <= 0) {
+      const notAudio = new Error('NOT_AUDIO_FILE: No valid audio/video stream found') as Error & {
+        code?: string;
+        status?: number;
+      };
+      notAudio.code = 'NOT_AUDIO_FILE';
+      notAudio.status = 400;
+      throw notAudio;
+    }
+    return Math.ceil(dur);
+  } catch (err) {
+    if ((err as { code?: string }).code === 'NOT_AUDIO_FILE') throw err;
+    const notAudio = new Error('NOT_AUDIO_FILE: Failed to parse ffprobe media metadata') as Error & {
+      code?: string;
+      status?: number;
+    };
+    notAudio.code = 'NOT_AUDIO_FILE';
+    notAudio.status = 400;
+    throw notAudio;
+  }
+}
+
 export async function sliceAudioSegment(
   sourceFilePath: string,
   outputDir: string,
@@ -386,12 +534,17 @@ async function transcribeSingleAudioRange(params: {
   fetchStartSeconds: number;
   fetchEndSeconds: number;
   segmentIndex: number;
+  modelOverride?: string;
   relaxedSafety?: boolean;
   signal?: AbortSignal;
 }): Promise<TranscriptUtterance[]> {
   if (params.signal?.aborted) {
     throw new Error('Request timeout aborted');
   }
+  const activeModel = sanitizeModelOverride(
+    params.modelOverride,
+    APP_CONFIG.TRANSCRIPTION_MODEL,
+  );
   const ai = getAiClient();
   const chunkPath = await sliceAudioSegment(
     params.sourceFilePath,
@@ -466,7 +619,7 @@ async function transcribeSingleAudioRange(params: {
     const response = await withTimeoutAndRetry(
       async (sig) => {
         return ai.models.generateContent({
-          model: APP_CONFIG.TRANSCRIPTION_MODEL,
+          model: activeModel,
           contents: [
             {
               role: 'user',
@@ -563,11 +716,19 @@ export async function transcribeSegmentWithFallbacks(params: {
   fetchStartSeconds: number;
   fetchEndSeconds: number;
   segmentIndex: number;
+  modelOverride?: string;
   signal?: AbortSignal;
-}): Promise<{ utterances: TranscriptUtterance[]; didSubSplit: boolean }> {
+}): Promise<{ utterances: TranscriptUtterance[]; didSubSplit: boolean; modelUsed: string }> {
+  const modelUsed = sanitizeModelOverride(
+    params.modelOverride,
+    APP_CONFIG.TRANSCRIPTION_MODEL,
+  );
   try {
-    const utterances = await transcribeSingleAudioRange(params);
-    return { utterances, didSubSplit: false };
+    const utterances = await transcribeSingleAudioRange({
+      ...params,
+      modelOverride: modelUsed,
+    });
+    return { utterances, didSubSplit: false, modelUsed };
   } catch (err) {
     if (params.signal?.aborted) {
       throw new Error('Request timeout aborted');
@@ -578,9 +739,10 @@ export async function transcribeSegmentWithFallbacks(params: {
     if (msg.includes('safety')) {
       const utterances = await transcribeSingleAudioRange({
         ...params,
+        modelOverride: modelUsed,
         relaxedSafety: true,
       });
-      return { utterances, didSubSplit: false };
+      return { utterances, didSubSplit: false, modelUsed };
     }
 
     // 2. MAX_TOKENS 或 JSON 不合法：自動細分成更短的 5 分鐘子片段重試
@@ -604,11 +766,267 @@ export async function transcribeSegmentWithFallbacks(params: {
           fetchStartSeconds: sub.fetchStartSeconds,
           fetchEndSeconds: sub.fetchEndSeconds,
           segmentIndex: params.segmentIndex,
+          modelOverride: modelUsed,
           signal: params.signal,
         });
         collected.push(...subItems);
       }
-      return { utterances: collected, didSubSplit: true };
+      return { utterances: collected, didSubSplit: true, modelUsed };
+    }
+
+    throw err;
+  }
+}
+
+function classifyYoutubeGeminiError(err: unknown): Error {
+  const anyErr = err as Error & { code?: string; status?: number };
+  const msg = String(anyErr?.message || '');
+  const lower = msg.toLowerCase();
+
+  if (
+    anyErr.status === 429 ||
+    String(anyErr.code || '').startsWith('QUOTA_') ||
+    classifyQuotaError(err)
+  ) {
+    return anyErr;
+  }
+
+  if (anyErr.code === 'YOUTUBE_UNAVAILABLE' || anyErr.code === 'YOUTUBE_RESTRICTED' || anyErr.code === 'INVALID_URL') {
+    return anyErr;
+  }
+
+  if (
+    lower.includes('geo') ||
+    lower.includes('region') ||
+    lower.includes('country') ||
+    lower.includes('copyright') ||
+    lower.includes('blocked in') ||
+    lower.includes('restricted')
+  ) {
+    const e = new Error(`YOUTUBE_RESTRICTED: ${msg}`) as Error & { code?: string; status?: number };
+    e.code = 'YOUTUBE_RESTRICTED';
+    e.status = 403;
+    return e;
+  }
+
+  if (
+    lower.includes('private') ||
+    lower.includes('unlisted') ||
+    lower.includes('unavailable') ||
+    lower.includes('deleted') ||
+    lower.includes('age') ||
+    lower.includes('video not found') ||
+    lower.includes('cannot access') ||
+    lower.includes('permission_denied') ||
+    anyErr.status === 404
+  ) {
+    const e = new Error(`YOUTUBE_UNAVAILABLE: ${msg}`) as Error & { code?: string; status?: number };
+    e.code = 'YOUTUBE_UNAVAILABLE';
+    e.status = 403;
+    return e;
+  }
+
+  return anyErr;
+}
+
+async function transcribeSingleYoutubeRange(params: {
+  youtubeUrl: string;
+  fetchStartSeconds: number;
+  fetchEndSeconds: number;
+  segmentIndex: number;
+  modelOverride?: string;
+  relaxedSafety?: boolean;
+  signal?: AbortSignal;
+}): Promise<TranscriptUtterance[]> {
+  // 在伺服器端重新驗證網址與 videoId，絕對不將未驗證的原始字串放進提示詞或 fileUri
+  const yt = parseYoutubeUrl(params.youtubeUrl);
+  if (!yt.ok) {
+    const e = new Error(yt.reason) as Error & { code?: string; status?: number };
+    e.code = yt.isPlaylistOrChannel ? 'YOUTUBE_PLAYLIST_NOT_SUPPORTED' : 'INVALID_URL';
+    e.status = 400;
+    throw e;
+  }
+
+  const activeModel = sanitizeModelOverride(
+    params.modelOverride,
+    APP_CONFIG.TRANSCRIPTION_MODEL,
+  );
+  const ai = getAiClient();
+  const startSec = Math.max(0, Math.floor(params.fetchStartSeconds));
+  const endSec = Math.max(startSec + 1, Math.ceil(params.fetchEndSeconds));
+  const spanSeconds = Math.max(1, endSec - startSec);
+
+  const prompt = [
+    '你是一位專精繁體中文（台灣用語）的影片逐字稿專業聽打員。',
+    `這是一段來自 YouTube 影片的片段（並非課堂錄音），片段長度約 ${spanSeconds} 秒（影片時間軸第 ${startSec} 秒至第 ${endSec} 秒，官方標準網址 ID：${yt.videoId}）。請專注於聽覺語音內容，完整、忠實轉錄成「繁體中文（台灣用語）」。`,
+    '【格式與規則】',
+    '1. startSeconds 必須填寫「相對於這段影片片段開頭，從 0 秒起算」的秒數（數字，例如 0、12.5、85），不要填整支影片的累計秒數，也不要寫 mm:ss 字串。',
+    '2. speaker 請依實際內容自然區分講者角色，例如「講者」、「主持人」、「來賓」、「旁白」、「訪談者」或「說話者A／B」等；若無法辨識身分請標示「未辨識」，不要硬套「老師／學生」或胡亂猜測。',
+    '3. topic 請歸納該段對話所屬的「段落主題」（精簡明確，例如：模型架構的核心取捨）。',
+    '4. text 請保留自然語氣與專有名詞（英文專有名詞可附於中文後），不要省略重要論點或舉例。',
+    params.relaxedSafety
+      ? '5. 本內容為公開知識／教育／訪談影片討論，請客觀逐字記錄對話內容，不須對學術或新聞討論案例做額外過濾。'
+      : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  try {
+    const response = await withTimeoutAndRetry(
+      async (sig) => {
+        return ai.models.generateContent({
+          model: activeModel,
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  fileData: {
+                    fileUri: yt.canonicalUrl,
+                  },
+                  // 靜態模式裁切（不設定自訂 fps）
+                  videoMetadata: {
+                    startOffset: `${startSec}s`,
+                    endOffset: `${endSec}s`,
+                  },
+                },
+                { text: prompt },
+              ],
+            },
+          ],
+          config: {
+            abortSignal: sig,
+            // 只需要聽覺內容，採用最低畫面解析度以節省 token 與提升速度
+            mediaResolution: MediaResolution.MEDIA_RESOLUTION_LOW,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  startSeconds: {
+                    type: Type.NUMBER,
+                    description: '相對於這段影片片段開頭的秒數（數字，必須從 0 秒起算）',
+                  },
+                  speaker: {
+                    type: Type.STRING,
+                    description: '依影片內容區分之說話者，例如：講者、主持人、來賓、未辨識',
+                  },
+                  topic: {
+                    type: Type.STRING,
+                    description: '此段落的討論主題標題',
+                  },
+                  text: {
+                    type: Type.STRING,
+                    description: '繁體中文（台灣用語）逐字稿內容',
+                  },
+                },
+                required: ['startSeconds', 'speaker', 'topic', 'text'],
+              },
+            },
+            ...(params.relaxedSafety
+              ? {
+                  safetySettings: [
+                    {
+                      category: HarmCategory.HARM_CATEGORY_HARASSMENT,
+                      threshold: HarmBlockThreshold.BLOCK_ONLY_HIGH,
+                    },
+                    {
+                      category: HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+                      threshold: HarmBlockThreshold.BLOCK_ONLY_HIGH,
+                    },
+                    {
+                      category: HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
+                      threshold: HarmBlockThreshold.BLOCK_ONLY_HIGH,
+                    },
+                    {
+                      category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
+                      threshold: HarmBlockThreshold.BLOCK_ONLY_HIGH,
+                    },
+                  ],
+                }
+              : {}),
+          },
+        });
+      },
+      { signal: params.signal },
+    );
+
+    if (params.signal?.aborted) {
+      throw new Error('Request timeout aborted');
+    }
+    assertNotBlocked(response);
+    const parsed = parseJsonSafely<RawModelUtterance[]>(response.text);
+    return normalizeYoutubeSegmentUtterances(
+      parsed,
+      startSec,
+      endSec,
+      params.segmentIndex,
+    );
+  } catch (err) {
+    throw classifyYoutubeGeminiError(err);
+  }
+}
+
+export async function transcribeYoutubeSegment(params: {
+  youtubeUrl: string;
+  fetchStartSeconds: number;
+  fetchEndSeconds: number;
+  segmentIndex: number;
+  modelOverride?: string;
+  signal?: AbortSignal;
+}): Promise<{ utterances: TranscriptUtterance[]; didSubSplit: boolean; modelUsed: string }> {
+  const modelUsed = sanitizeModelOverride(
+    params.modelOverride,
+    APP_CONFIG.TRANSCRIPTION_MODEL,
+  );
+  try {
+    const utterances = await transcribeSingleYoutubeRange({
+      ...params,
+      modelOverride: modelUsed,
+    });
+    return { utterances, didSubSplit: false, modelUsed };
+  } catch (err) {
+    if (params.signal?.aborted) {
+      throw new Error('Request timeout aborted');
+    }
+    const msg = String((err as Error)?.message || '').toLowerCase();
+
+    if (msg.includes('safety')) {
+      const utterances = await transcribeSingleYoutubeRange({
+        ...params,
+        modelOverride: modelUsed,
+        relaxedSafety: true,
+      });
+      return { utterances, didSubSplit: false, modelUsed };
+    }
+
+    if (
+      (msg.includes('max_tokens') || msg.includes('json') || msg.includes('truncated')) &&
+      params.fetchEndSeconds - params.fetchStartSeconds > 180
+    ) {
+      const subRanges = splitSegmentIntoSubRanges(
+        params.fetchStartSeconds,
+        params.fetchEndSeconds,
+        10,
+      );
+      const collected: TranscriptUtterance[] = [];
+      for (const sub of subRanges) {
+        if (params.signal?.aborted) {
+          throw new Error('Request timeout aborted');
+        }
+        const subItems = await transcribeSingleYoutubeRange({
+          youtubeUrl: params.youtubeUrl,
+          fetchStartSeconds: sub.fetchStartSeconds,
+          fetchEndSeconds: sub.fetchEndSeconds,
+          segmentIndex: params.segmentIndex,
+          modelOverride: modelUsed,
+          signal: params.signal,
+        });
+        collected.push(...subItems);
+      }
+      return { utterances: collected, didSubSplit: true, modelUsed };
     }
 
     throw err;
@@ -624,7 +1042,9 @@ function formatTranscriptForPrompt(utterances: TranscriptUtterance[]): string {
 export async function generateLectureSummary(
   utterances: TranscriptUtterance[],
   title: string,
+  modelOverride?: string,
 ): Promise<SummaryData> {
+  const activeSummaryModel = sanitizeModelOverride(modelOverride, APP_CONFIG.SUMMARY_MODEL);
   const ai = getAiClient();
   const fullText = formatTranscriptForPrompt(utterances);
 
@@ -714,7 +1134,7 @@ export async function generateLectureSummary(
     for (let i = 0; i < chunks.length; i++) {
       const resp = await withTimeoutAndRetry(() =>
         ai.models.generateContent({
-          model: APP_CONFIG.SUMMARY_MODEL,
+          model: activeSummaryModel,
           contents: [
             {
               role: 'user',
@@ -738,7 +1158,7 @@ export async function generateLectureSummary(
 
     const mergeResp = await withTimeoutAndRetry(() =>
       ai.models.generateContent({
-        model: APP_CONFIG.SUMMARY_MODEL,
+        model: activeSummaryModel,
         contents: [
           {
             role: 'user',
@@ -763,7 +1183,7 @@ export async function generateLectureSummary(
 
   const response = await withTimeoutAndRetry(() =>
     ai.models.generateContent({
-      model: APP_CONFIG.SUMMARY_MODEL,
+      model: activeSummaryModel,
       contents: [
         {
           role: 'user',
@@ -799,7 +1219,9 @@ export async function generateLectureQuiz(params: {
   count: number;
   difficulty: QuizDifficulty;
   wrongTopics?: string[];
+  modelOverride?: string;
 }): Promise<{ questions: QuizQuestion[]; flashcards: FlashcardItem[] }> {
+  const activeQuizModel = sanitizeModelOverride(params.modelOverride, APP_CONFIG.QUIZ_MODEL);
   const ai = getAiClient();
   const contextText = buildAnalysisContext(
     params.utterances,
@@ -827,7 +1249,7 @@ export async function generateLectureQuiz(params: {
 
   const response = await withTimeoutAndRetry(() =>
     ai.models.generateContent({
-      model: APP_CONFIG.QUIZ_MODEL,
+      model: activeQuizModel,
       contents: [{ role: 'user', parts: [{ text: prompt }] }],
       config: {
         thinkingConfig: {
@@ -994,7 +1416,12 @@ export async function generateCriticalThinking(
   utterances: TranscriptUtterance[],
   title: string,
   summary?: SummaryData | null,
+  modelOverride?: string,
 ): Promise<CriticalThinkingData> {
+  const activeCriticalModel = sanitizeModelOverride(
+    modelOverride,
+    APP_CONFIG.CRITICAL_THINKING_MODEL,
+  );
   const ai = getAiClient();
   const contextText = buildAnalysisContext(
     utterances,
@@ -1019,7 +1446,7 @@ export async function generateCriticalThinking(
 
   const response = await withTimeoutAndRetry(() =>
     ai.models.generateContent({
-      model: APP_CONFIG.CRITICAL_THINKING_MODEL,
+      model: activeCriticalModel,
       contents: [{ role: 'user', parts: [{ text: prompt }] }],
       config: {
         thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },

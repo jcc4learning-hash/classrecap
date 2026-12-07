@@ -13,6 +13,7 @@ import {
 import type { PlainErrorDetail, SummaryData } from '../types/lecture';
 import { secondsToHms } from '../utils/lectureLogic';
 import { ErrorCard } from './ErrorCard';
+import { TimestampAction } from './TimestampAction';
 
 interface SummaryTabProps {
   title: string;
@@ -22,6 +23,7 @@ interface SummaryTabProps {
   onGenerate: () => void;
   onSeekAndPlay: (seconds: number) => void;
   onExportPdf: () => void;
+  externalVideoId?: string;
 }
 
 export function SummaryTab({
@@ -32,6 +34,7 @@ export function SummaryTab({
   onGenerate,
   onSeekAndPlay,
   onExportPdf,
+  externalVideoId,
 }: SummaryTabProps) {
   const [copied, setCopied] = useState(false);
 
@@ -178,13 +181,12 @@ export function SummaryTab({
         <div className="divide-y divide-slate-200 dark:divide-slate-800 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
           {summary.outline.map((item, idx) => (
             <div key={idx} className="p-4 sm:p-5 flex items-start gap-3">
-              <button
-                type="button"
-                onClick={() => onSeekAndPlay(item.startSeconds)}
+              <TimestampAction
+                seconds={item.startSeconds}
+                externalVideoId={externalVideoId}
+                onSeekAndPlay={onSeekAndPlay}
                 className="mt-0.5 px-2 py-0.5 rounded font-mono text-xs tabular-nums bg-slate-100 dark:bg-slate-800 text-sky-800 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/60 transition-colors cursor-pointer shrink-0"
-              >
-                [{secondsToHms(item.startSeconds)}]
-              </button>
+              />
               <div className="space-y-1">
                 <h3 className="text-sm sm:text-base font-semibold text-slate-900 dark:text-slate-100">
                   {idx + 1}. {item.topic}
@@ -207,13 +209,12 @@ export function SummaryTab({
         <ul className="space-y-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5">
           {summary.keyPoints.map((kp, idx) => (
             <li key={idx} className="flex items-start gap-3 leading-relaxed">
-              <button
-                type="button"
-                onClick={() => onSeekAndPlay(kp.startSeconds)}
+              <TimestampAction
+                seconds={kp.startSeconds}
+                externalVideoId={externalVideoId}
+                onSeekAndPlay={onSeekAndPlay}
                 className="mt-0.5 px-2 py-0.5 rounded font-mono text-xs tabular-nums bg-slate-100 dark:bg-slate-800 text-sky-800 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/60 transition-colors cursor-pointer shrink-0"
-              >
-                [{secondsToHms(kp.startSeconds)}]
-              </button>
+              />
               <span className="text-slate-800 dark:text-slate-200">{kp.point}</span>
             </li>
           ))}
@@ -236,13 +237,12 @@ export function SummaryTab({
                   <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
                     {g.term}
                   </h3>
-                  <button
-                    type="button"
-                    onClick={() => onSeekAndPlay(g.startSeconds)}
+                  <TimestampAction
+                    seconds={g.startSeconds}
+                    externalVideoId={externalVideoId}
+                    onSeekAndPlay={onSeekAndPlay}
                     className="px-2 py-0.5 rounded font-mono text-xs tabular-nums bg-slate-100 dark:bg-slate-800 text-sky-800 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/60 cursor-pointer shrink-0"
-                  >
-                    [{secondsToHms(g.startSeconds)}]
-                  </button>
+                  />
                 </div>
                 <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
                   {g.definition}
@@ -267,13 +267,12 @@ export function SummaryTab({
             <ul className="space-y-2.5 text-sm">
               {summary.teacherReminders.map((r, idx) => (
                 <li key={idx} className="flex items-start gap-2.5 leading-relaxed">
-                  <button
-                    type="button"
-                    onClick={() => onSeekAndPlay(r.startSeconds)}
+                  <TimestampAction
+                    seconds={r.startSeconds}
+                    externalVideoId={externalVideoId}
+                    onSeekAndPlay={onSeekAndPlay}
                     className="mt-0.5 px-1.5 py-0.5 rounded font-mono text-xs tabular-nums bg-amber-100 dark:bg-amber-900/60 text-amber-900 dark:text-amber-200 cursor-pointer shrink-0"
-                  >
-                    [{secondsToHms(r.startSeconds)}]
-                  </button>
+                  />
                   <div>
                     <span className="font-semibold text-amber-900 dark:text-amber-300 mr-1.5">
                       {r.category} ·
@@ -299,13 +298,12 @@ export function SummaryTab({
             <ul className="space-y-2.5 text-sm">
               {summary.actionItems.map((a, idx) => (
                 <li key={idx} className="flex items-start gap-2.5 leading-relaxed">
-                  <button
-                    type="button"
-                    onClick={() => onSeekAndPlay(a.startSeconds)}
+                  <TimestampAction
+                    seconds={a.startSeconds}
+                    externalVideoId={externalVideoId}
+                    onSeekAndPlay={onSeekAndPlay}
                     className="mt-0.5 px-1.5 py-0.5 rounded font-mono text-xs tabular-nums bg-slate-100 dark:bg-slate-800 text-sky-800 dark:text-sky-300 cursor-pointer shrink-0"
-                  >
-                    [{secondsToHms(a.startSeconds)}]
-                  </button>
+                  />
                   <div>
                     <p className="text-slate-800 dark:text-slate-200">{a.task}</p>
                     {a.deadline && (

@@ -1,6 +1,7 @@
-import { Pause, Play, RotateCcw, RotateCw, Upload, Volume2 } from 'lucide-react';
+import { ExternalLink, Pause, Play, RotateCcw, RotateCw, Upload, Volume2 } from 'lucide-react';
 import type { ChangeEvent, RefObject } from 'react';
-import { secondsToHms } from '../utils/lectureLogic';
+import type { LectureSource } from '../types/lecture';
+import { formatLectureSourceLabel, isSafeHttpUrl, secondsToHms } from '../utils/lectureLogic';
 
 const PLAYBACK_RATES = [0.75, 1, 1.25, 1.5, 2] as const;
 
@@ -8,6 +9,7 @@ interface AudioPlayerBarProps {
   audioRef: RefObject<HTMLAudioElement | null>;
   audioUrl: string | null;
   title: string;
+  source?: LectureSource;
   currentTime: number;
   duration: number;
   isPlaying: boolean;
@@ -21,6 +23,7 @@ interface AudioPlayerBarProps {
 export function AudioPlayerBar({
   audioUrl,
   title,
+  source,
   currentTime,
   duration,
   isPlaying,
@@ -51,6 +54,18 @@ export function AudioPlayerBar({
             <p className="text-sm font-medium text-slate-800 dark:text-slate-100 truncate">
               {title}
             </p>
+            {source?.type === 'podcast_url' && source.url && isSafeHttpUrl(source.url) && (
+              <a
+                href={source.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                title={formatLectureSourceLabel(source, title)}
+                className="hidden sm:inline-flex items-center gap-1 text-xs text-sky-700 dark:text-sky-400 hover:underline shrink-0 whitespace-nowrap"
+              >
+                原始連結
+                <ExternalLink className="w-3 h-3" />
+              </a>
+            )}
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0" role="group" aria-label="播放倍速">
