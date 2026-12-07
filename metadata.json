@@ -1,0 +1,6 @@
+{
+  "name": "課堂錄音智析筆記",
+  "description": "專為長時間上課錄音打造的分段轉錄、重點整理、模擬考題與批判性思考學習分析工具。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
