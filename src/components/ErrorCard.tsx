@@ -6,10 +6,21 @@ interface ErrorCardProps {
   error: PlainErrorDetail;
   onRetry?: () => void;
   retryLabel?: string;
+  onResetDefaultModel?: () => void;
+  resetModelLabel?: string;
 }
 
-export function ErrorCard({ error, onRetry, retryLabel = '重試失敗片段' }: ErrorCardProps) {
+export function ErrorCard({
+  error,
+  onRetry,
+  retryLabel = '重試失敗片段',
+  onResetDefaultModel,
+  resetModelLabel = '改回預設模型',
+}: ErrorCardProps) {
   const [copied, setCopied] = useState(false);
+  const showResetDefaultModel =
+    Boolean(onResetDefaultModel) &&
+    (error.code === 'MODEL_UNSUPPORTED_FEATURE' || error.code === 'MODEL_NOT_ALLOWED');
 
   const handleCopy = async () => {
     const text = [
@@ -70,6 +81,17 @@ export function ErrorCard({ error, onRetry, retryLabel = '重試失敗片段' }:
       </div>
 
       <div className="mt-4 flex flex-wrap items-center gap-3 pl-8">
+        {showResetDefaultModel && onResetDefaultModel && (
+          <button
+            type="button"
+            data-testid="reset-default-model-btn"
+            onClick={onResetDefaultModel}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium bg-amber-600 hover:bg-amber-700 text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            {resetModelLabel}
+          </button>
+        )}
         {onRetry && (
           <button
             type="button"

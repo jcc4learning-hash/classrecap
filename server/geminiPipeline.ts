@@ -30,17 +30,22 @@ import {
   normalizeYoutubeSegmentUtterances,
   parseYoutubeUrl,
   quotaKindToErrorCode,
+  resolveAllowedModel,
   secondsToHms,
   splitSegmentIntoSubRanges,
   type QuotaClassification,
   type RawModelUtterance,
 } from '../src/utils/lectureLogic.ts';
 
-function sanitizeModelOverride(rawModel: unknown, fallback: string): string {
-  if (typeof rawModel !== 'string') return fallback;
-  const trimmed = rawModel.trim().replace(/^models\//i, '');
-  if (!/^[a-zA-Z0-9._-]{3,80}$/.test(trimmed)) return fallback;
-  return trimmed;
+export function assertAllowedModelOrDefault(rawModel: unknown, fallback: string): string {
+  const res = resolveAllowedModel(rawModel, fallback, process.env.EXTRA_ALLOWED_MODELS);
+  if (!res.ok) {
+    const err = new Error(`這個模型不在允許清單內（${res.requestedModel}）`);
+    (err as Error & { status?: number; code?: string }).status = 400;
+    (err as Error & { status?: number; code?: string }).code = 'MODEL_NOT_ALLOWED';
+    throw err;
+  }
+  return res.model;
 }
 
 type EnrichedQuotaError = Error & {
@@ -541,7 +546,7 @@ async function transcribeSingleAudioRange(params: {
   if (params.signal?.aborted) {
     throw new Error('Request timeout aborted');
   }
-  const activeModel = sanitizeModelOverride(
+  const activeModel = assertAllowedModelOrDefault(
     params.modelOverride,
     APP_CONFIG.TRANSCRIPTION_MODEL,
   );
@@ -719,7 +724,7 @@ export async function transcribeSegmentWithFallbacks(params: {
   modelOverride?: string;
   signal?: AbortSignal;
 }): Promise<{ utterances: TranscriptUtterance[]; didSubSplit: boolean; modelUsed: string }> {
-  const modelUsed = sanitizeModelOverride(
+  const modelUsed = assertAllowedModelOrDefault(
     params.modelOverride,
     APP_CONFIG.TRANSCRIPTION_MODEL,
   );
@@ -847,7 +852,7 @@ async function transcribeSingleYoutubeRange(params: {
     throw e;
   }
 
-  const activeModel = sanitizeModelOverride(
+  const activeModel = assertAllowedModelOrDefault(
     params.modelOverride,
     APP_CONFIG.TRANSCRIPTION_MODEL,
   );
@@ -977,7 +982,7 @@ export async function transcribeYoutubeSegment(params: {
   modelOverride?: string;
   signal?: AbortSignal;
 }): Promise<{ utterances: TranscriptUtterance[]; didSubSplit: boolean; modelUsed: string }> {
-  const modelUsed = sanitizeModelOverride(
+  const modelUsed = assertAllowedModelOrDefault(
     params.modelOverride,
     APP_CONFIG.TRANSCRIPTION_MODEL,
   );
@@ -1044,7 +1049,7 @@ export async function generateLectureSummary(
   title: string,
   modelOverride?: string,
 ): Promise<SummaryData> {
-  const activeSummaryModel = sanitizeModelOverride(modelOverride, APP_CONFIG.SUMMARY_MODEL);
+  const activeSummaryModel = assertAllowedModelOrDefault(modelOverride, APP_CONFIG.SUMMARY_MODEL);
   const ai = getAiClient();
   const fullText = formatTranscriptForPrompt(utterances);
 
@@ -1221,7 +1226,7 @@ export async function generateLectureQuiz(params: {
   wrongTopics?: string[];
   modelOverride?: string;
 }): Promise<{ questions: QuizQuestion[]; flashcards: FlashcardItem[] }> {
-  const activeQuizModel = sanitizeModelOverride(params.modelOverride, APP_CONFIG.QUIZ_MODEL);
+  const activeQuizModel = assertAllowedModelOrDefault(params.modelOverride, APP_CONFIG.QUIZ_MODEL);
   const ai = getAiClient();
   const contextText = buildAnalysisContext(
     params.utterances,
@@ -1369,11 +1374,16 @@ export async function gradeShortAnswer(params: {
   referenceAnswer: string;
   userAnswer: string;
   conceptTag: string;
+  modelOverride?: string;
 }): Promise<{ score: number; isCorrect: boolean; feedback: string }> {
+  const activeQuizModel = assertAllowedModelOrDefault(
+    params.modelOverride,
+    APP_CONFIG.QUIZ_MODEL,
+  );
   const ai = getAiClient();
   const response = await withTimeoutAndRetry(() =>
     ai.models.generateContent({
-      model: APP_CONFIG.QUIZ_MODEL,
+      model: activeQuizModel,
       contents: [
         {
           role: 'user',
@@ -1418,7 +1428,7 @@ export async function generateCriticalThinking(
   summary?: SummaryData | null,
   modelOverride?: string,
 ): Promise<CriticalThinkingData> {
-  const activeCriticalModel = sanitizeModelOverride(
+  const activeCriticalModel = assertAllowedModelOrDefault(
     modelOverride,
     APP_CONFIG.CRITICAL_THINKING_MODEL,
   );
@@ -1573,11 +1583,16 @@ export async function critiqueSocraticResponse(params: {
   question: string;
   userResponse: string;
   transcriptExcerpt: string;
+  modelOverride?: string;
 }): Promise<{ feedback: string }> {
+  const activeCriticalModel = assertAllowedModelOrDefault(
+    params.modelOverride,
+    APP_CONFIG.CRITICAL_THINKING_MODEL,
+  );
   const ai = getAiClient();
   const response = await withTimeoutAndRetry(() =>
     ai.models.generateContent({
-      model: APP_CONFIG.CRITICAL_THINKING_MODEL,
+      model: activeCriticalModel,
       contents: [
         {
           role: 'user',

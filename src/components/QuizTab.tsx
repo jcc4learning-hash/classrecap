@@ -46,6 +46,7 @@ interface QuizTabProps {
     userAnswer: string,
   ) => Promise<{ score: number; isCorrect: boolean; feedback: string }>;
   onSeekAndPlay: (seconds: number) => void;
+  onResetDefaultModel?: () => void;
   externalVideoId?: string;
 }
 
@@ -58,6 +59,7 @@ export function QuizTab({
   onSaveAttempt,
   onGradeSubjective,
   onSeekAndPlay,
+  onResetDefaultModel,
   externalVideoId,
 }: QuizTabProps) {
   const [count, setCount] = useState<number>(
@@ -152,6 +154,7 @@ export function QuizTab({
         error={error}
         onRetry={() => onGenerateQuiz(count, difficulty)}
         retryLabel="重新產生模擬考題"
+        onResetDefaultModel={onResetDefaultModel}
       />
     );
   }
@@ -302,8 +305,26 @@ export function QuizTab({
         )}
       </div>
 
-      {error && <ErrorCard error={error} onRetry={() => onGenerateQuiz(count, difficulty)} />}
-      {gradeError && <ErrorCard error={gradeError} />}
+      {error && (
+        <ErrorCard
+          error={error}
+          onRetry={() => onGenerateQuiz(count, difficulty)}
+          onResetDefaultModel={onResetDefaultModel}
+        />
+      )}
+      {gradeError && (
+        <ErrorCard
+          error={gradeError}
+          onResetDefaultModel={
+            onResetDefaultModel
+              ? () => {
+                  setGradeError(null);
+                  onResetDefaultModel();
+                }
+              : undefined
+          }
+        />
+      )}
 
       {isGenerating && (
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-10 text-center space-y-3">

@@ -77,17 +77,57 @@ export const APP_CONFIG = {
   SUPPORTED_EXTENSIONS: ['mp3', 'm4a', 'wav', 'aac', 'ogg', 'flac'] as const,
 } as const;
 
+export interface ModelCapabilities {
+  audioFile: boolean;
+  youtube: boolean;
+  structuredJson: boolean;
+  thinking: boolean;
+  textAnalysis: boolean;
+}
+
+export type ModelUsablePurpose = 'transcription' | 'analysis';
+
 export interface ModelPreset {
   id: string;
   label: string;
+  note?: string;
+  supports: ModelCapabilities;
+  usableFor: readonly ModelUsablePurpose[];
 }
 
+/** 已從預設選單移除、不應再延續套用的舊模型 ID */
+export const DEPRECATED_REMOVED_MODELS: ReadonlySet<string> = new Set([
+  'gemini-3.5-transcribe',
+]);
+
 /**
- * 可換用的 Gemini 模型清單（供額度用完時於暫停卡片切換，使用者可自行在此新增或於介面輸入其他模型名稱）
+ * 可換用的 Gemini 模型清單（供額度用完時於暫停卡片切換，使用者可自行在此新增或於介面輸入其他經伺服器核准的模型名稱）
  */
 export const MODEL_PRESETS: readonly ModelPreset[] = [
-  { id: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen（目前預設・標準均衡）' },
-  { id: 'gemini-3.1-flash-lite', label: 'gemini-3.1-flash-lite（輕量快速）' },
-  { id: 'gemini-3.5-transcribe', label: 'gemini-3.5-transcribe（語音轉錄專用）' },
+  {
+    id: 'gemini-4-hydrogen',
+    label: 'gemini-4-hydrogen（目前預設・標準均衡）',
+    supports: {
+      audioFile: true,
+      youtube: true,
+      structuredJson: true,
+      thinking: true,
+      textAnalysis: true,
+    },
+    usableFor: ['transcription', 'analysis'],
+  },
+  {
+    id: 'gemini-3.1-flash-lite',
+    label: 'gemini-3.1-flash-lite（輕量快速・未經本 App 實測，換用後請先用測試模式確認）',
+    note: '未經本 App 實測，換用後請先用測試模式確認。',
+    supports: {
+      audioFile: true,
+      youtube: true,
+      structuredJson: true,
+      thinking: true,
+      textAnalysis: true,
+    },
+    usableFor: ['transcription', 'analysis'],
+  },
 ] as const;
 

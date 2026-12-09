@@ -14,7 +14,25 @@ export function PrintableReport({ session, scope }: PrintableReportProps) {
   const showQuiz = scope === 'all' || scope === 'quiz';
   const showCritical = scope === 'all' || scope === 'critical';
 
-  const topicGroups = groupUtterancesByTopic(session.transcript);
+  const safeTranscript = Array.isArray(session.transcript) ? session.transcript : [];
+  const topicGroups = groupUtterancesByTopic(safeTranscript);
+
+  const summary = session.summary;
+  const summaryOutline = Array.isArray(summary?.outline) ? summary.outline : [];
+  const summaryKeyPoints = Array.isArray(summary?.keyPoints) ? summary.keyPoints : [];
+  const summaryGlossary = Array.isArray(summary?.glossary) ? summary.glossary : [];
+  const summaryReminders = Array.isArray(summary?.teacherReminders) ? summary.teacherReminders : [];
+  const summaryActionItems = Array.isArray(summary?.actionItems) ? summary.actionItems : [];
+
+  const quizQuestions = Array.isArray(session.quiz?.questions) ? session.quiz.questions : [];
+
+  const critical = session.criticalThinking;
+  const criticalAssumptions = Array.isArray(critical?.assumptions) ? critical.assumptions : [];
+  const criticalCounterpoints = Array.isArray(critical?.counterpoints) ? critical.counterpoints : [];
+  const criticalEvidenceChecks = Array.isArray(critical?.evidenceChecks) ? critical.evidenceChecks : [];
+  const criticalSocraticQuestions = Array.isArray(critical?.socraticQuestions)
+    ? critical.socraticQuestions
+    : [];
 
   return (
     <div className="hidden print:block text-slate-900 space-y-6">
@@ -31,15 +49,15 @@ export function PrintableReport({ session, scope }: PrintableReportProps) {
         )}
       </header>
 
-      {showSummary && session.summary && (
+      {showSummary && summary && (
         <section className="space-y-4">
           <h2 className="text-xl font-bold border-b border-slate-300 pb-1">重點整理</h2>
-          <p className="font-semibold">一句話總結：{session.summary.oneSentenceSummary}</p>
+          <p className="font-semibold">一句話總結：{summary.oneSentenceSummary || '—'}</p>
 
           <div>
             <h3 className="font-bold mb-1">本堂課大綱</h3>
             <ul className="list-disc pl-5 space-y-1 text-sm">
-              {session.summary.outline.map((o, i) => (
+              {summaryOutline.map((o, i) => (
                 <li key={i}>
                   [{secondsToHms(o.startSeconds)}] <strong>{o.topic}</strong>：{o.summary}
                 </li>
@@ -50,7 +68,7 @@ export function PrintableReport({ session, scope }: PrintableReportProps) {
           <div>
             <h3 className="font-bold mb-1">核心重點</h3>
             <ul className="list-disc pl-5 space-y-1 text-sm">
-              {session.summary.keyPoints.map((k, i) => (
+              {summaryKeyPoints.map((k, i) => (
                 <li key={i}>
                   [{secondsToHms(k.startSeconds)}] {k.point}
                 </li>
@@ -58,11 +76,11 @@ export function PrintableReport({ session, scope }: PrintableReportProps) {
             </ul>
           </div>
 
-          {session.summary.glossary.length > 0 && (
+          {summaryGlossary.length > 0 && (
             <div>
               <h3 className="font-bold mb-1">名詞與概念解釋</h3>
               <ul className="list-disc pl-5 space-y-1 text-sm">
-                {session.summary.glossary.map((g, i) => (
+                {summaryGlossary.map((g, i) => (
                   <li key={i}>
                     <strong>{g.term}</strong> [{secondsToHms(g.startSeconds)}]：{g.definition}
                   </li>
@@ -71,11 +89,11 @@ export function PrintableReport({ session, scope }: PrintableReportProps) {
             </div>
           )}
 
-          {session.summary.teacherReminders.length > 0 && (
+          {summaryReminders.length > 0 && (
             <div>
               <h3 className="font-bold mb-1">老師強調或提醒</h3>
               <ul className="list-disc pl-5 space-y-1 text-sm">
-                {session.summary.teacherReminders.map((r, i) => (
+                {summaryReminders.map((r, i) => (
                   <li key={i}>
                     （{r.category}）[{secondsToHms(r.startSeconds)}] {r.text}
                   </li>
@@ -84,11 +102,11 @@ export function PrintableReport({ session, scope }: PrintableReportProps) {
             </div>
           )}
 
-          {session.summary.actionItems.length > 0 && (
+          {summaryActionItems.length > 0 && (
             <div>
               <h3 className="font-bold mb-1">待辦與作業事項</h3>
               <ul className="list-disc pl-5 space-y-1 text-sm">
-                {session.summary.actionItems.map((a, i) => (
+                {summaryActionItems.map((a, i) => (
                   <li key={i}>
                     {a.task} {a.deadline ? `（期限：${a.deadline}）` : ''} [{secondsToHms(a.startSeconds)}]
                   </li>
@@ -99,18 +117,18 @@ export function PrintableReport({ session, scope }: PrintableReportProps) {
         </section>
       )}
 
-      {showQuiz && session.quiz && (
+      {showQuiz && session.quiz && quizQuestions.length > 0 && (
         <section className="space-y-4">
           <h2 className="text-xl font-bold border-b border-slate-300 pb-1">
             模擬考題（含標準答案與解析）
           </h2>
           <div className="space-y-4">
-            {session.quiz.questions.map((q, i) => (
+            {quizQuestions.map((q, i) => (
               <div key={q.id} className="print-break-inside-avoid border border-slate-300 rounded p-3 text-sm space-y-1">
                 <p className="font-bold">
                   {i + 1}. [{q.conceptTag} · {q.difficulty}] {q.question}
                 </p>
-                {q.options && (
+                {Array.isArray(q.options) && q.options.length > 0 && (
                   <ul className="pl-5 list-alpha space-y-0.5">
                     {q.options.map((opt, oi) => (
                       <li key={oi}>• {opt}</li>
@@ -133,15 +151,15 @@ export function PrintableReport({ session, scope }: PrintableReportProps) {
         </section>
       )}
 
-      {showCritical && session.criticalThinking && (
+      {showCritical && critical && (
         <section className="space-y-4">
           <h2 className="text-xl font-bold border-b border-slate-300 pb-1">批判性思考</h2>
-          <p className="text-xs italic">{session.criticalThinking.honestyDisclaimer}</p>
+          <p className="text-xs italic">{critical.honestyDisclaimer || ''}</p>
 
           <div>
             <h3 className="font-bold mb-1">前提假設</h3>
             <ul className="list-disc pl-5 space-y-1 text-sm">
-              {session.criticalThinking.assumptions.map((a, i) => (
+              {criticalAssumptions.map((a, i) => (
                 <li key={i}>
                   [{secondsToHms(a.startSeconds)}] <strong>{a.statement}</strong> — {a.implicitAssumption}
                 </li>
@@ -152,7 +170,7 @@ export function PrintableReport({ session, scope }: PrintableReportProps) {
           <div>
             <h3 className="font-bold mb-1">反面觀點</h3>
             <ul className="list-disc pl-5 space-y-1 text-sm">
-              {session.criticalThinking.counterpoints.map((c, i) => (
+              {criticalCounterpoints.map((c, i) => (
                 <li key={i}>
                   [{secondsToHms(c.startSeconds)}] <strong>{c.mainClaim}</strong>（{c.schoolOrAngle}）：{c.counterpoint}
                 </li>
@@ -163,7 +181,7 @@ export function PrintableReport({ session, scope }: PrintableReportProps) {
           <div>
             <h3 className="font-bold mb-1">證據檢驗</h3>
             <ul className="list-disc pl-5 space-y-1 text-sm">
-              {session.criticalThinking.evidenceChecks.map((e, i) => (
+              {criticalEvidenceChecks.map((e, i) => (
                 <li key={i}>
                   [{e.status}] [{secondsToHms(e.startSeconds)}] {e.claim} — {e.note}
                 </li>
@@ -174,7 +192,7 @@ export function PrintableReport({ session, scope }: PrintableReportProps) {
           <div>
             <h3 className="font-bold mb-1">蘇格拉底式提問</h3>
             <ol className="list-decimal pl-5 space-y-2 text-sm">
-              {session.criticalThinking.socraticQuestions.map((s) => (
+              {criticalSocraticQuestions.map((s) => (
                 <li key={s.id}>
                   <div>
                     [{s.level}] {s.question}
@@ -194,7 +212,7 @@ export function PrintableReport({ session, scope }: PrintableReportProps) {
           {topicGroups.map((g, gi) => (
             <div key={gi} className="space-y-1">
               <h3 className="font-bold text-base mt-3">{g.topic}</h3>
-              {g.utterances.map((u) => (
+              {(Array.isArray(g.utterances) ? g.utterances : []).map((u) => (
                 <p key={u.id} className="text-sm leading-relaxed">
                   <span className="font-mono text-xs mr-1">[{secondsToHms(u.startSeconds)}]</span>
                   <strong>{u.speaker}：</strong>

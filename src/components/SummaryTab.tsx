@@ -23,6 +23,7 @@ interface SummaryTabProps {
   onGenerate: () => void;
   onSeekAndPlay: (seconds: number) => void;
   onExportPdf: () => void;
+  onResetDefaultModel?: () => void;
   externalVideoId?: string;
 }
 
@@ -34,9 +35,16 @@ export function SummaryTab({
   onGenerate,
   onSeekAndPlay,
   onExportPdf,
+  onResetDefaultModel,
   externalVideoId,
 }: SummaryTabProps) {
   const [copied, setCopied] = useState(false);
+
+  const outline = Array.isArray(summary?.outline) ? summary.outline : [];
+  const keyPoints = Array.isArray(summary?.keyPoints) ? summary.keyPoints : [];
+  const glossary = Array.isArray(summary?.glossary) ? summary.glossary : [];
+  const teacherReminders = Array.isArray(summary?.teacherReminders) ? summary.teacherReminders : [];
+  const actionItems = Array.isArray(summary?.actionItems) ? summary.actionItems : [];
 
   const handleCopy = async () => {
     if (!summary) return;
@@ -44,30 +52,30 @@ export function SummaryTab({
       `# ${title} — 課堂重點整理`,
       '',
       `## 一句話總結本堂課`,
-      summary.oneSentenceSummary,
+      summary.oneSentenceSummary || '',
       '',
       `## 本堂課大綱`,
-      ...summary.outline.map(
+      ...outline.map(
         (o) => `- [${secondsToHms(o.startSeconds)}] ${o.topic}：${o.summary}`,
       ),
       '',
       `## 核心重點`,
-      ...summary.keyPoints.map(
+      ...keyPoints.map(
         (k, i) => `${i + 1}. [${secondsToHms(k.startSeconds)}] ${k.point}`,
       ),
       '',
       `## 名詞與概念解釋`,
-      ...summary.glossary.map(
+      ...glossary.map(
         (g) => `- **${g.term}** [${secondsToHms(g.startSeconds)}]：${g.definition}`,
       ),
       '',
       `## 老師強調或提醒事項`,
-      ...summary.teacherReminders.map(
+      ...teacherReminders.map(
         (r) => `- （${r.category}）[${secondsToHms(r.startSeconds)}] ${r.text}`,
       ),
       '',
       `## 待辦與作業事項`,
-      ...summary.actionItems.map(
+      ...actionItems.map(
         (a) =>
           `- ${a.task}${a.deadline ? `（期限：${a.deadline}）` : ''} [${secondsToHms(a.startSeconds)}]`,
       ),
@@ -83,7 +91,14 @@ export function SummaryTab({
   };
 
   if (error && !summary) {
-    return <ErrorCard error={error} onRetry={onGenerate} retryLabel="重新產生重點整理" />;
+    return (
+      <ErrorCard
+        error={error}
+        onRetry={onGenerate}
+        retryLabel="重新產生重點整理"
+        onResetDefaultModel={onResetDefaultModel}
+      />
+    );
   }
 
   if (isGenerating && !summary) {
@@ -160,7 +175,14 @@ export function SummaryTab({
         </div>
       </div>
 
-      {error && <ErrorCard error={error} onRetry={onGenerate} retryLabel="重試產生重點整理" />}
+      {error && (
+        <ErrorCard
+          error={error}
+          onRetry={onGenerate}
+          retryLabel="重試產生重點整理"
+          onResetDefaultModel={onResetDefaultModel}
+        />
+      )}
 
       {/* 一句話總結 */}
       <section className="rounded-2xl border border-sky-200 dark:border-sky-900/60 bg-sky-50/60 dark:bg-sky-950/30 p-6 space-y-2">
@@ -179,7 +201,7 @@ export function SummaryTab({
           本堂課大綱
         </h2>
         <div className="divide-y divide-slate-200 dark:divide-slate-800 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
-          {summary.outline.map((item, idx) => (
+          {outline.map((item, idx) => (
             <div key={idx} className="p-4 sm:p-5 flex items-start gap-3">
               <TimestampAction
                 seconds={item.startSeconds}
@@ -207,7 +229,7 @@ export function SummaryTab({
           核心重點
         </h2>
         <ul className="space-y-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5">
-          {summary.keyPoints.map((kp, idx) => (
+          {keyPoints.map((kp, idx) => (
             <li key={idx} className="flex items-start gap-3 leading-relaxed">
               <TimestampAction
                 seconds={kp.startSeconds}
@@ -222,13 +244,13 @@ export function SummaryTab({
       </section>
 
       {/* 名詞與概念解釋 */}
-      {summary.glossary.length > 0 && (
+      {glossary.length > 0 && (
         <section className="space-y-4">
           <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">
             名詞與概念解釋
           </h2>
           <div className="grid sm:grid-cols-2 gap-4">
-            {summary.glossary.map((g, idx) => (
+            {glossary.map((g, idx) => (
               <div
                 key={idx}
                 className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-2"
@@ -259,13 +281,13 @@ export function SummaryTab({
           <h2 className="text-base font-bold text-amber-950 dark:text-amber-200">
             老師強調或提醒事項
           </h2>
-          {summary.teacherReminders.length === 0 ? (
+          {teacherReminders.length === 0 ? (
             <p className="text-sm text-slate-500 dark:text-slate-400">
               本堂課未偵測到特別標註的考點或提醒。
             </p>
           ) : (
             <ul className="space-y-2.5 text-sm">
-              {summary.teacherReminders.map((r, idx) => (
+              {teacherReminders.map((r, idx) => (
                 <li key={idx} className="flex items-start gap-2.5 leading-relaxed">
                   <TimestampAction
                     seconds={r.startSeconds}
@@ -290,13 +312,13 @@ export function SummaryTab({
             <CheckSquare className="w-4 h-4 text-sky-700 dark:text-sky-400" />
             待辦與作業事項
           </h2>
-          {summary.actionItems.length === 0 ? (
+          {actionItems.length === 0 ? (
             <p className="text-sm text-slate-500 dark:text-slate-400">
               本堂課未提到具體作業或待辦事項。
             </p>
           ) : (
             <ul className="space-y-2.5 text-sm">
-              {summary.actionItems.map((a, idx) => (
+              {actionItems.map((a, idx) => (
                 <li key={idx} className="flex items-start gap-2.5 leading-relaxed">
                   <TimestampAction
                     seconds={a.startSeconds}

@@ -21,6 +21,7 @@ interface CriticalThinkingTabProps {
   onGenerate: () => void;
   onSeekAndPlay: (seconds: number) => void;
   onAskSocraticFeedback: (questionId: string, userResponse: string) => Promise<void>;
+  onResetDefaultModel?: () => void;
   externalVideoId?: string;
 }
 
@@ -31,6 +32,7 @@ export function CriticalThinkingTab({
   onGenerate,
   onSeekAndPlay,
   onAskSocraticFeedback,
+  onResetDefaultModel,
   externalVideoId,
 }: CriticalThinkingTabProps) {
   const [drafts, setDrafts] = useState<Record<string, string>>({});
@@ -58,6 +60,7 @@ export function CriticalThinkingTab({
         error={error}
         onRetry={onGenerate}
         retryLabel="重新產生批判性思考"
+        onResetDefaultModel={onResetDefaultModel}
       />
     );
   }
@@ -91,6 +94,13 @@ export function CriticalThinkingTab({
     );
   }
 
+  const assumptions = Array.isArray(criticalThinking?.assumptions) ? criticalThinking.assumptions : [];
+  const counterpoints = Array.isArray(criticalThinking?.counterpoints) ? criticalThinking.counterpoints : [];
+  const evidenceChecks = Array.isArray(criticalThinking?.evidenceChecks) ? criticalThinking.evidenceChecks : [];
+  const blindSpots = Array.isArray(criticalThinking?.blindSpots) ? criticalThinking.blindSpots : [];
+  const crossDomainLinks = Array.isArray(criticalThinking?.crossDomainLinks) ? criticalThinking.crossDomainLinks : [];
+  const socraticQuestions = Array.isArray(criticalThinking?.socraticQuestions) ? criticalThinking.socraticQuestions : [];
+
   return (
     <div className="space-y-8">
       {/* 誠實原則聲明與重新產生按鈕 */}
@@ -119,7 +129,13 @@ export function CriticalThinkingTab({
         </button>
       </div>
 
-      {error && <ErrorCard error={error} onRetry={onGenerate} />}
+      {error && (
+        <ErrorCard
+          error={error}
+          onRetry={onGenerate}
+          onResetDefaultModel={onResetDefaultModel}
+        />
+      )}
 
       {/* 1. 前提假設 */}
       <section className="space-y-4">
@@ -128,7 +144,7 @@ export function CriticalThinkingTab({
           這個說法的前提假設是什麼？
         </h2>
         <div className="space-y-4">
-          {criticalThinking.assumptions.map((item, idx) => (
+          {assumptions.map((item, idx) => (
             <article
               key={idx}
               className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-2.5"
@@ -163,7 +179,7 @@ export function CriticalThinkingTab({
           反面觀點與不同學派看法
         </h2>
         <div className="space-y-4">
-          {criticalThinking.counterpoints.map((item, idx) => (
+          {counterpoints.map((item, idx) => (
             <article
               key={idx}
               className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-2.5"
@@ -207,7 +223,7 @@ export function CriticalThinkingTab({
           證據檢驗
         </h2>
         <div className="divide-y divide-slate-200 dark:divide-slate-800 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
-          {criticalThinking.evidenceChecks.map((ev, idx) => (
+          {evidenceChecks.map((ev, idx) => (
             <div key={idx} className="p-5 space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
@@ -252,7 +268,7 @@ export function CriticalThinkingTab({
             盲點與限制
           </h2>
           <div className="space-y-3">
-            {criticalThinking.blindSpots.map((b, idx) => (
+            {blindSpots.map((b, idx) => (
               <div
                 key={idx}
                 className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-1.5"
@@ -283,7 +299,7 @@ export function CriticalThinkingTab({
             跨領域連結
           </h2>
           <div className="space-y-3">
-            {criticalThinking.crossDomainLinks.map((c, idx) => (
+            {crossDomainLinks.map((c, idx) => (
               <div
                 key={idx}
                 className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-1.5"
@@ -320,10 +336,22 @@ export function CriticalThinkingTab({
           </p>
         </div>
 
-        {socraticError && <ErrorCard error={socraticError} />}
+        {socraticError && (
+          <ErrorCard
+            error={socraticError}
+            onResetDefaultModel={
+              onResetDefaultModel
+                ? () => {
+                    setSocraticError(null);
+                    onResetDefaultModel();
+                  }
+                : undefined
+            }
+          />
+        )}
 
         <div className="space-y-5">
-          {criticalThinking.socraticQuestions.map((sq, idx) => {
+          {socraticQuestions.map((sq, idx) => {
             const val = drafts[sq.id] ?? sq.userResponse ?? '';
             const isWorking = loadingQuestionId === sq.id;
             return (

@@ -14,6 +14,8 @@ import {
   computeYoutubeQuotaSummary,
   countCompletedSegments,
   detectAbsoluteYoutubeTimestamps,
+  detectInterruptedSession,
+  detectUnsupportedModelFeature,
   estimatePostAnalysisRemainingSeconds,
   estimateRemainingSeconds,
   evaluateQuotaPauseState,
@@ -32,18 +34,25 @@ import {
   isAudioDurationMismatch,
   isBlockedHostname,
   isExpiredByAge,
+  isPausableQuotaCode,
   isPrivateOrReservedIp,
   mapErrorToPlainChinese,
   mergeSegmentTranscripts,
+  migrateSessionModelOverrides,
   normalizeSegmentUtterances,
   normalizeYoutubeSegmentUtterances,
+  parseAllowedModelsList,
   parseItunesDuration,
   parsePodcastRssXml,
+  parseSimulateQuotaParam,
   parseYoutubeUrl,
+  recoverInterruptedSession,
+  resolveAllowedModel,
   secondsToHms,
   shouldWarnBeforeQuotaResume,
   splitSegmentIntoSubRanges,
 } from './lectureLogic';
+import { MODEL_PRESETS } from '../config/models';
 import {
   HtmlAudioController,
   YouTubeController,
@@ -918,4 +927,478 @@ test('evaluateQuotaPauseState and shouldWarnBeforeQuotaResume handle pre-recover
   assert.equal(preflightAfter.shouldWarn, false);
 });
 
+test('detectInterruptedSession identifies processing/pending transcribing, post-analysis, and upload interruptions while excluding terminal/paused/active runs', () => {
+  const baseSegments: SegmentTask[] = [
+    { index: 0, startSeconds: 0, endSeconds: 600, fetchStartSeconds: 0, fetchEndSeconds: 615, status: 'done', utterances: [] },
+    { index: 1, startSeconds: 600, endSeconds: 1200, fetchStartSeconds: 585, fetchEndSeconds: 1215, status: 'processing', utterances: [] },
+    { index: 2, startSeconds: 1200, endSeconds: 1800, fetchStartSeconds: 1185, fetchEndSeconds: 1800, status: 'pending', utterances: [] },
+  ];
+
+  const makeSession = (
+    overrides: Partial<LectureSession>,
+  ): LectureSession => ({
+    id: 'lec-int-1',
+    title: '測試中斷課程',
+    fileName: 'test.mp3',
+    fileSize: 1024,
+    mimeType: 'audio/mpeg',
+    durationSeconds: 1800,
+    createdAt: 1,
+    updatedAt: 1,
+    processingStrategy: 'test',
+    status: 'transcribing',
+    stageLabel: '轉錄中',
+    uploadPercent: 100,
+    segments: baseSegments,
+    transcript: [],
+    ...overrides,
+  });
+
+  // 1. 有片段處於 processing -> kind: 'transcribing'
+  const r1 = detectInterruptedSession(makeSession({}), false);
+  assert.equal(r1.interrupted, true);
+  if (r1.interrupted) {
+    assert.equal(r1.kind, 'transcribing');
+    assert.equal(r1.doneCount, 1);
+    assert.equal(r1.remainingCount, 2);
+  }
+
+  // 2. status 為 transcribing、無 processing 但仍有 pending -> kind: 'transcribing'
+  const r2 = detectInterruptedSession(
+    makeSession({
+      segments: [
+        { ...baseSegments[0], status: 'done' },
+        { ...baseSegments[1], status: 'pending' },
+        { ...baseSegments[2], status: 'pending' },
+      ],
+    }),
+    false,
+  );
+  assert.equal(r2.interrupted, true);
+  if (r2.interrupted) {
+    assert.equal(r2.kind, 'transcribing');
+    assert.equal(r2.doneCount, 1);
+    assert.equal(r2.remainingCount, 2);
+  }
+
+  // 3. 所有片段皆 done，但 status 在 summarizing / quizzing / critical -> kind: 'analysis'
+  for (const st of ['summarizing', 'quizzing', 'critical'] as const) {
+    const r3 = detectInterruptedSession(
+      makeSession({
+        status: st,
+        segments: baseSegments.map((s) => ({ ...s, status: 'done' })),
+      }),
+      false,
+    );
+    assert.equal(r3.interrupted, true);
+    if (r3.interrupted) {
+      assert.equal(r3.kind, 'analysis');
+      assert.equal(r3.pausedAnalysisStage, st);
+      assert.equal(r3.doneCount, 3);
+      assert.equal(r3.remainingCount, 0);
+    }
+  }
+
+  // 4. status 為 uploading / polling -> kind: 'upload'
+  for (const st of ['uploading', 'polling'] as const) {
+    const r4 = detectInterruptedSession(
+      makeSession({ status: st, segments: [] }),
+      false,
+    );
+    assert.equal(r4.interrupted, true);
+    if (r4.interrupted) {
+      assert.equal(r4.kind, 'upload');
+    }
+  }
+
+  // 5. paused_quota, completed, failed, partial_failed 與 isProcessingNow=true 不算被中斷
+  for (const st of ['paused_quota', 'completed', 'failed', 'partial_failed'] as const) {
+    const res = detectInterruptedSession(makeSession({ status: st }), false);
+    assert.equal(res.interrupted, false);
+  }
+  assert.equal(detectInterruptedSession(makeSession({}), true).interrupted, false);
+});
+
+test('recoverInterruptedSession resets processing segments to pending and updates status/stageLabel', () => {
+  const session: LectureSession = {
+    id: 'lec-rec-1',
+    title: '中斷還原測試',
+    fileName: 'rec.mp3',
+    fileSize: 2048,
+    mimeType: 'audio/mpeg',
+    durationSeconds: 1800,
+    createdAt: 1,
+    updatedAt: 1,
+    processingStrategy: 'test',
+    status: 'transcribing',
+    stageLabel: '第 2 / 3 段轉錄中',
+    uploadPercent: 100,
+    segments: [
+      { index: 0, startSeconds: 0, endSeconds: 600, fetchStartSeconds: 0, fetchEndSeconds: 615, status: 'done', utterances: [] },
+      { index: 1, startSeconds: 600, endSeconds: 1200, fetchStartSeconds: 585, fetchEndSeconds: 1215, status: 'processing', utterances: [] },
+      { index: 2, startSeconds: 1200, endSeconds: 1800, fetchStartSeconds: 1185, fetchEndSeconds: 1800, status: 'pending', utterances: [] },
+    ],
+    transcript: [],
+  };
+
+  const recovered = recoverInterruptedSession(session, false, 999999);
+  assert.equal(recovered.changed, true);
+  assert.equal(recovered.session.status, 'partial_failed');
+  assert.equal(recovered.session.stageLabel, '上次處理被中斷（可能是關閉了頁面或電腦睡眠）');
+  assert.equal(recovered.session.segments[0].status, 'done');
+  assert.equal(recovered.session.segments[1].status, 'pending');
+  assert.equal(recovered.session.segments[2].status, 'pending');
+  assert.equal(recovered.session.interruptedInfo?.kind, 'transcribing');
+  assert.equal(recovered.session.interruptedInfo?.doneCount, 1);
+  assert.equal(recovered.session.interruptedInfo?.remainingCount, 2);
+  assert.equal(recovered.session.interruptedInfo?.interruptedAt, 999999);
+
+  // 已還原過（status = partial_failed）再次檢查時不會重複變更
+  const secondPass = recoverInterruptedSession(recovered.session, false);
+  assert.equal(secondPass.changed, false);
+});
+
+test('parseSimulateQuotaParam accepts valid simulateQuota query values and ignores invalid ones', () => {
+  assert.equal(parseSimulateQuotaParam('?simulateQuota=per_day'), 'per_day');
+  assert.equal(parseSimulateQuotaParam('?foo=1&simulateQuota=per_minute'), 'per_minute');
+  assert.equal(parseSimulateQuotaParam('?simulateQuota=SPEND_CAP'), 'spend_cap');
+  assert.equal(parseSimulateQuotaParam('?simulateQuota=unknown'), 'unknown');
+  assert.equal(parseSimulateQuotaParam('?simulateQuota=bogus'), null);
+  assert.equal(parseSimulateQuotaParam(''), null);
+});
+
+test('MODEL_PRESETS excludes gemini-3.5-transcribe and includes capability metadata on retained presets', () => {
+  const ids = MODEL_PRESETS.map((p) => p.id);
+  assert.equal(ids.includes('gemini-3.5-transcribe'), false);
+  assert.equal(ids.includes('gemini-4-hydrogen'), true);
+  assert.equal(ids.includes('gemini-3.1-flash-lite'), true);
+
+  for (const preset of MODEL_PRESETS) {
+    assert.ok(preset.supports);
+    assert.equal(typeof preset.supports.audioFile, 'boolean');
+    assert.equal(typeof preset.supports.youtube, 'boolean');
+    assert.equal(typeof preset.supports.structuredJson, 'boolean');
+    assert.equal(typeof preset.supports.thinking, 'boolean');
+    assert.equal(typeof preset.supports.textAnalysis, 'boolean');
+    assert.ok(preset.usableFor.length > 0);
+  }
+});
+
+test('migrateSessionModelOverrides migrates legacy modelOverride and discards gemini-3.5-transcribe', () => {
+  const makeBase = (overrides: Partial<LectureSession>): LectureSession => ({
+    id: 'lec-mig-1',
+    title: '模型遷移測試',
+    fileName: 'test.mp3',
+    fileSize: 1024,
+    mimeType: 'audio/mpeg',
+    durationSeconds: 600,
+    createdAt: 1,
+    updatedAt: 1,
+    processingStrategy: 'test',
+    status: 'paused_quota',
+    stageLabel: '已暫停',
+    uploadPercent: 100,
+    segments: [],
+    transcript: [],
+    ...overrides,
+  });
+
+  // 1. 舊紀錄 modelOverride = gemini-3.1-flash-lite -> 同時填入 transcriptionModelOverride 與 analysisModelOverride，並清空 modelOverride
+  const m1 = migrateSessionModelOverrides(
+    makeBase({ modelOverride: 'gemini-3.1-flash-lite' }),
+  );
+  assert.equal(m1.changed, true);
+  assert.equal(m1.session.modelOverride, undefined);
+  assert.equal(m1.session.transcriptionModelOverride, 'gemini-3.1-flash-lite');
+  assert.equal(m1.session.analysisModelOverride, 'gemini-3.1-flash-lite');
+
+  // 2. 舊紀錄 modelOverride = gemini-3.5-transcribe -> 直接丟棄，改為預設 (undefined)
+  const m2 = migrateSessionModelOverrides(
+    makeBase({ modelOverride: 'gemini-3.5-transcribe' }),
+  );
+  assert.equal(m2.changed, true);
+  assert.equal(m2.session.modelOverride, undefined);
+  assert.equal(m2.session.transcriptionModelOverride, undefined);
+  assert.equal(m2.session.analysisModelOverride, undefined);
+
+  // 3. 即使已分別設定但其中一個誤選 gemini-3.5-transcribe 也會被丟棄，另一個保留
+  const m3 = migrateSessionModelOverrides(
+    makeBase({
+      transcriptionModelOverride: 'gemini-3.5-transcribe',
+      analysisModelOverride: 'gemini-3.1-flash-lite',
+    }),
+  );
+  assert.equal(m3.changed, true);
+  assert.equal(m3.session.transcriptionModelOverride, undefined);
+  assert.equal(m3.session.analysisModelOverride, 'gemini-3.1-flash-lite');
+
+  // 4. 已經乾淨的新紀錄不應再次觸發變更
+  const m4 = migrateSessionModelOverrides(m1.session);
+  assert.equal(m4.changed, false);
+});
+
+test('parseAllowedModelsList and resolveAllowedModel enforce MODEL_PRESETS + EXTRA_ALLOWED_MODELS whitelist', () => {
+  const extra = 'gemini-3.1-pro-preview, models/custom-lab-model-v2';
+  const whitelist = parseAllowedModelsList(extra);
+  assert.equal(whitelist.has('gemini-4-hydrogen'), true);
+  assert.equal(whitelist.has('gemini-3.1-flash-lite'), true);
+  assert.equal(whitelist.has('gemini-3.1-pro-preview'), true);
+  assert.equal(whitelist.has('custom-lab-model-v2'), true);
+  assert.equal(whitelist.has('gemini-3.5-transcribe'), false);
+
+  // 未傳入或空字串 -> 使用預設值
+  assert.deepEqual(resolveAllowedModel(undefined, 'gemini-4-hydrogen', extra), {
+    ok: true,
+    model: 'gemini-4-hydrogen',
+  });
+  assert.deepEqual(resolveAllowedModel('   ', 'gemini-4-hydrogen', extra), {
+    ok: true,
+    model: 'gemini-4-hydrogen',
+  });
+
+  // 在白名單內的內建或 EXTRA 模型皆可通過
+  assert.deepEqual(resolveAllowedModel('gemini-3.1-flash-lite', 'gemini-4-hydrogen', extra), {
+    ok: true,
+    model: 'gemini-3.1-flash-lite',
+  });
+  assert.deepEqual(resolveAllowedModel('models/custom-lab-model-v2', 'gemini-4-hydrogen', extra), {
+    ok: true,
+    model: 'custom-lab-model-v2',
+  });
+
+  // 不在清單內的模型（含已移除的 gemini-3.5-transcribe 與未核准字串）一律拒絕
+  assert.deepEqual(resolveAllowedModel('gemini-3.5-transcribe', 'gemini-4-hydrogen', extra), {
+    ok: false,
+    requestedModel: 'gemini-3.5-transcribe',
+  });
+  assert.deepEqual(resolveAllowedModel('gpt-4o-mini', 'gemini-4-hydrogen', extra), {
+    ok: false,
+    requestedModel: 'gpt-4o-mini',
+  });
+  assert.deepEqual(resolveAllowedModel('../bad-path', 'gemini-4-hydrogen', extra), {
+    ok: false,
+    requestedModel: '../bad-path',
+  });
+});
+
+test('detectUnsupportedModelFeature and mapErrorToPlainChinese produce clear Traditional Chinese guidance for model errors', () => {
+  assert.equal(
+    detectUnsupportedModelFeature('ThinkingConfig is not supported for this model.', 400),
+    '思考模式（thinking）',
+  );
+  assert.equal(
+    detectUnsupportedModelFeature('response_schema / JSON mode is not supported by this model', 400),
+    'JSON 結構化輸出',
+  );
+  assert.equal(
+    detectUnsupportedModelFeature('Video fileUri input is not enabled for this model', 400),
+    '這種輸入格式（音訊或影片）',
+  );
+
+  const unsupportedThinking = mapErrorToPlainChinese({
+    status: 400,
+    message: 'ThinkingConfig is not supported for this model.',
+    stage: '產生重點整理',
+  });
+  assert.equal(unsupportedThinking.code, 'MODEL_UNSUPPORTED_FEATURE');
+  assert.ok(
+    unsupportedThinking.whatHappened.includes('這個模型不支援 思考模式（thinking），請改回預設模型'),
+  );
+
+  const notAllowed = mapErrorToPlainChinese({
+    status: 400,
+    code: 'MODEL_NOT_ALLOWED',
+    message: '這個模型不在允許清單內',
+    stage: '轉錄',
+  });
+  assert.equal(notAllowed.code, 'MODEL_NOT_ALLOWED');
+  assert.ok(notAllowed.whatHappened.includes('這個模型不在允許清單內'));
+});
+
+test('mapErrorToPlainChinese explains access code errors in plain Traditional Chinese without misreporting as GEMINI_API_KEY errors', () => {
+  const required = mapErrorToPlainChinese({
+    status: 401,
+    code: 'ACCESS_CODE_REQUIRED',
+    stage: '驗證伺服器存取密碼',
+  });
+  assert.equal(required.code, 'ACCESS_CODE_REQUIRED');
+  assert.ok(required.whatHappened.includes('存取密碼'));
+  assert.equal(required.whatHappened.includes('Gemini'), false);
+
+  const invalid = mapErrorToPlainChinese({
+    status: 401,
+    code: 'ACCESS_CODE_INVALID',
+    remainingAttempts: 7,
+    stage: '驗證伺服器存取密碼',
+  });
+  assert.equal(invalid.code, 'ACCESS_CODE_INVALID');
+  assert.ok(invalid.whatHappened.includes('存取密碼不正確'));
+  assert.ok(invalid.whatHappened.includes('7 次'));
+
+  const locked = mapErrorToPlainChinese({
+    status: 429,
+    code: 'ACCESS_LOCKED',
+    retryAfterSeconds: 900,
+    stage: '驗證伺服器存取密碼',
+  });
+  assert.equal(locked.code, 'ACCESS_LOCKED');
+  assert.ok(locked.whatHappened.includes('15 分鐘'));
+  assert.equal(locked.quota, undefined);
+
+  assert.equal(
+    buildHealthWarningMessage({
+      ffmpeg: false,
+      ffprobe: false,
+      hasApiKey: false,
+      accessRequired: true,
+    }),
+    null,
+  );
+});
+
+test('classifyQuotaError avoids spend_cap false positives on billing/plan/budget/cap words and follows strict 1a->1b->1c->1d order', () => {
+  // 1. Gemini 一般 429 含 "billing" 與 "plan" -> 絕不可判為 spend_cap
+  const billingPlan429 = classifyQuotaError({
+    status: 429,
+    message: 'You exceeded your current quota, please check your plan and billing details.',
+  });
+  assert.ok(billingPlan429);
+  assert.notEqual(billingPlan429.kind, 'spend_cap');
+  assert.equal(billingPlan429.kind, 'unknown_quota');
+
+  // 單獨出現 cap / budget / billing / plan 也絕不可判成 spend_cap
+  for (const word of ['billing', 'cap', 'budget', 'plan']) {
+    const singleWord429 = classifyQuotaError({
+      status: 429,
+      message: `Quota exceeded (${word} check required)`,
+    });
+    assert.ok(singleWord429);
+    assert.notEqual(singleWord429.kind, 'spend_cap');
+  }
+
+  // 2. quotaId "GenerateRequestsPerDayPerProjectPerModel-FreeTier" -> per_day（即便訊息含 billing）
+  const qPerDay = classifyQuotaError({
+    status: 429,
+    message: 'You exceeded your current quota, please check your plan and billing details.',
+    details: [
+      {
+        '@type': 'type.googleapis.com/google.rpc.QuotaFailure',
+        violations: [
+          {
+            quotaId: 'GenerateRequestsPerDayPerProjectPerModel-FreeTier',
+            quotaMetric: 'generativelanguage.googleapis.com/generate_content_free_tier_requests',
+          },
+        ],
+      },
+    ],
+  });
+  assert.ok(qPerDay);
+  assert.equal(qPerDay.kind, 'per_day');
+
+  // 3. quotaId "GenerateContentInputTokensPerModelPerMinute-FreeTier" 或 "GenerateRequestsPerMinutePerProjectPerModel-FreeTier" -> per_minute
+  for (const id of [
+    'GenerateContentInputTokensPerModelPerMinute-FreeTier',
+    'GenerateRequestsPerMinutePerProjectPerModel-FreeTier',
+  ]) {
+    const qPerMin = classifyQuotaError({
+      status: 429,
+      message: 'You exceeded your current quota, please check your plan and billing details.',
+      details: [
+        {
+          '@type': 'type.googleapis.com/google.rpc.QuotaFailure',
+          violations: [{ quotaId: id }],
+        },
+      ],
+    });
+    assert.ok(qPerMin);
+    assert.equal(qPerMin.kind, 'per_minute');
+    assert.equal(qPerMin.quotaId, id);
+  }
+
+  // 4. 訊息含 "monthly spending cap exceeded" -> spend_cap
+  const qSpendCap = classifyQuotaError({
+    status: 429,
+    message: 'RESOURCE_EXHAUSTED: monthly spending cap exceeded',
+  });
+  assert.ok(qSpendCap);
+  assert.equal(qSpendCap.kind, 'spend_cap');
+
+  // 5. 只有 status 429 沒其他資訊 -> unknown_quota
+  const qOnly429 = classifyQuotaError({ status: 429 });
+  assert.ok(qOnly429);
+  assert.equal(qOnly429.kind, 'unknown_quota');
+  assert.ok(qOnly429.rawHint.includes('status: 429'));
+
+  // 6. retryDelay "30s" 且無 quotaId -> per_minute
+  const qRetry30 = classifyQuotaError({
+    status: 429,
+    message: 'You exceeded your current quota, please check your plan and billing details.',
+    details: [
+      {
+        '@type': 'type.googleapis.com/google.rpc.RetryInfo',
+        retryDelay: '30s',
+      },
+    ],
+  });
+  assert.ok(qRetry30);
+  assert.equal(qRetry30.kind, 'per_minute');
+  assert.equal(qRetry30.retryAfterSeconds, 30);
+
+  // retryDelay 120s -> per_minute; 121s -> unknown_quota
+  assert.equal(
+    classifyQuotaError({
+      status: 429,
+      details: [{ retryDelay: '120s' }],
+    })?.kind,
+    'per_minute',
+  );
+  assert.equal(
+    classifyQuotaError({
+      status: 429,
+      details: [{ retryDelay: '121s' }],
+    })?.kind,
+    'unknown_quota',
+  );
+});
+
+test('isPausableQuotaCode, buildQuotaPauseInfo, and mapErrorToPlainChinese support updated quota messages and unknown_quota pausing', () => {
+  assert.equal(isPausableQuotaCode('QUOTA_PER_DAY'), true);
+  assert.equal(isPausableQuotaCode('QUOTA_SPEND_CAP'), true);
+  assert.equal(isPausableQuotaCode('QUOTA_UNKNOWN'), true);
+  assert.equal(isPausableQuotaCode('QUOTA_PER_MINUTE'), false);
+
+  const perDayErr = mapErrorToPlainChinese({
+    status: 429,
+    code: 'QUOTA_PER_DAY',
+    message: 'PerDay quota exhausted',
+  });
+  assert.ok(perDayErr.possibleCause.includes('aistudio.google.com/rate-limit'));
+  assert.ok(perDayErr.possibleCause.includes('台灣時間每天 16:00（夏令時間 15:00）重置'));
+  assert.ok(perDayErr.quota?.rawHint?.includes('status: 429'));
+
+  const perMinuteErr = mapErrorToPlainChinese({
+    status: 429,
+    details: [{ retryDelay: '30s' }],
+  });
+  assert.equal(perMinuteErr.code, 'QUOTA_PER_MINUTE');
+  assert.ok(perMinuteErr.whatHappened.includes('請求太密集，稍等約 30 秒會自動重試。'));
+
+  const spendCapErr = mapErrorToPlainChinese({
+    status: 429,
+    message: 'monthly spending cap exceeded',
+  });
+  assert.equal(spendCapErr.code, 'QUOTA_SPEND_CAP');
+  assert.ok(spendCapErr.whatHappened.includes('已達你在 Google AI Studio 設定的花費上限，請到 Spend 頁面調整'));
+
+  const unknownErr = mapErrorToPlainChinese({
+    status: 429,
+    message: 'You exceeded your current quota, please check your plan and billing details.',
+  });
+  assert.equal(unknownErr.code, 'QUOTA_UNKNOWN');
+  assert.ok(unknownErr.whatHappened.includes('無法確定是哪一種額度，請稍後再試或切換模型'));
+
+  const pauseInfo = buildQuotaPauseInfo(unknownErr, 'transcribing', 1_700_000_000_000);
+  assert.equal(pauseInfo.kind, 'unknown_quota');
+  assert.equal(pauseInfo.resumeAtMs, undefined);
+});
 

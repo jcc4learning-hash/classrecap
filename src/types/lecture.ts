@@ -5,7 +5,10 @@ export interface PlainErrorQuotaInfo {
   retryAfterSeconds?: number;
   resumeAtMs?: number;
   quotaId?: string;
+  rawHint?: string;
 }
+
+export type ModelPurpose = 'transcription' | 'analysis';
 
 export interface PlainErrorDetail {
   whatHappened: string;
@@ -16,6 +19,8 @@ export interface PlainErrorDetail {
   segmentRange?: string;
   rawMessage?: string;
   quota?: PlainErrorQuotaInfo;
+  unsupportedFeature?: string;
+  modelResetTarget?: ModelPurpose | 'both';
 }
 
 export interface TranscriptUtterance {
@@ -189,6 +194,17 @@ export type SessionStatus =
   | 'partial_failed'
   | 'failed';
 
+export type InterruptedKind = 'transcribing' | 'analysis' | 'upload';
+
+export interface InterruptedInfo {
+  kind: InterruptedKind;
+  doneCount: number;
+  remainingCount: number;
+  totalCount: number;
+  interruptedAt: number;
+  pausedAnalysisStage?: 'summarizing' | 'quizzing' | 'critical';
+}
+
 export interface QuotaPauseInfo {
   kind: QuotaErrorKind;
   since: number;
@@ -268,11 +284,15 @@ export interface LectureSession {
   criticalThinking?: CriticalThinkingData;
   analysisBasis?: AnalysisBasis;
   quotaPause?: QuotaPauseInfo;
+  interruptedInfo?: InterruptedInfo;
   lastPerDayQuotaPause?: {
     since: number;
     resumeAtMs?: number;
   };
+  /** @deprecated 已拆分為 transcriptionModelOverride 與 analysisModelOverride，僅保留供舊紀錄自動遷移 */
   modelOverride?: string;
+  transcriptionModelOverride?: string;
+  analysisModelOverride?: string;
   error?: PlainErrorDetail;
   isDemo?: boolean;
 }

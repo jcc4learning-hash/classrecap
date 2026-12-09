@@ -11,6 +11,7 @@ import {
 import { APP_CONFIG } from './config/models';
 import type {
   LectureSession,
+  ModelPurpose,
   PlainErrorDetail,
   QuizAttempt,
   QuizDifficulty,
@@ -34,9 +35,13 @@ import {
   isPausableQuotaCode,
   mapErrorToPlainChinese,
   mergeSegmentTranscripts,
+  migrateSessionModelOverrides,
+  parseSimulateQuotaParam,
+  recoverInterruptedSession,
   secondsToHms,
   type PostAnalysisStage,
   type ServerHealthStatus,
+  type SimulateQuotaKind,
 } from './utils/lectureLogic';
 import {
   deleteSessionFromDb,
@@ -61,8 +66,11 @@ import {
   generateQuizApi,
   generateSummaryApi,
   gradeShortAnswerApi,
+  onAccessChallenge,
+  setSimulateQuotaHeader,
   transcribeSegmentApi,
   uploadAudioWithProgress,
+  verifyAccessCodeApi,
 } from './utils/apiClient';
 import {
   HtmlAudioController,
@@ -76,7 +84,9 @@ import { TranscriptTab } from './components/TranscriptTab';
 import { SummaryTab } from './components/SummaryTab';
 import { QuizTab } from './components/QuizTab';
 import { CriticalThinkingTab } from './components/CriticalThinkingTab';
+import { InterruptedSessionCard } from './components/InterruptedSessionCard';
 import { QuotaPauseCard } from './components/QuotaPauseCard';
+import { AccessCodeModal } from './components/AccessCodeModal';
 import { PrintableReport, type PdfExportScope } from './components/PrintableReport';
 
 type WorkspaceTab = 'transcript' | 'summary' | 'quiz' | 'critical';
@@ -95,6 +105,17 @@ export default function App() {
   const [etaSeconds, setEtaSeconds] = useState<number | null>(null);
   const [postAnalysisNote, setPostAnalysisNote] = useState<string | null>(null);
   const [serverHealth, setServerHealth] = useState<ServerHealthStatus | null>(null);
+  const [accessRequired, setAccessRequired] = useState(false);
+  const [accessLocked, setAccessLocked] = useState(false);
+  const [accessError, setAccessError] = useState<PlainErrorDetail | null>(null);
+  const [isVerifyingAccess, setIsVerifyingAccess] = useState(false);
+  const [activeSessionHasAudioBlob, setActiveSessionHasAudioBlob] = useState(false);
+  const [simulateQuotaParam, setSimulateQuotaParam] = useState<SimulateQuotaKind | null>(() =>
+    parseSimulateQuotaParam(typeof window !== 'undefined' ? window.location.search : ''),
+  );
+  const activeSimulateQuota: SimulateQuotaKind | null = serverHealth?.allowSimulateQuota
+    ? simulateQuotaParam
+    : null;
 
   // 分頁按需生成狀態
   const [isGenSummary, setIsGenSummary] = useState(false);
@@ -127,6 +148,39 @@ export default function App() {
     isYoutubeSession && activeSession?.source?.embedDisabled
       ? activeSession.source.videoId
       : undefined;
+
+  useEffect(() => {
+    setSimulateQuotaHeader(activeSimulateQuota);
+  }, [activeSimulateQuota]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const id = activeSession?.id;
+    if (!id) {
+      setActiveSessionHasAudioBlob(false);
+      return;
+    }
+    getAudioBlobFromDb(id).then((blob) => {
+      if (!cancelled) {
+        setActiveSessionHasAudioBlob(Boolean(blob));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSession?.id]);
+
+  const handleDisableSimulateQuota = () => {
+    setSimulateQuotaParam(null);
+    setSimulateQuotaHeader(null);
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('simulateQuota');
+      window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+    } catch {
+      // ignore URL rewrite errors
+    }
+  };
 
   // 為音訊與 Podcast 模式建立 HtmlAudioController；切換為 YouTube 時由 YouTubePlayerBar 接管
   useEffect(() => {
@@ -209,6 +263,24 @@ export default function App() {
     setHistory(items);
   }, []);
 
+  const restoreHistoryOnStartup = useCallback(async () => {
+    const items = await listSessionsFromDb();
+    let changedAny = false;
+    const nextItems: LectureSession[] = [];
+    for (const item of items) {
+      const migrated = migrateSessionModelOverrides(item);
+      const recovered = recoverInterruptedSession(migrated.session, false);
+      if (migrated.changed || recovered.changed) {
+        changedAny = true;
+        await saveSessionToDb(recovered.session);
+        nextItems.push(recovered.session);
+      } else {
+        nextItems.push(item);
+      }
+    }
+    setHistory(changedAny ? await listSessionsFromDb() : nextItems);
+  }, []);
+
   const attachAudioUrl = useCallback((blob: Blob | undefined) => {
     setAudioUrl((prev) => {
       if (prev) URL.revokeObjectURL(prev);
@@ -233,18 +305,21 @@ export default function App() {
     setUploadError(null);
     const demo = createDemoLectureSession();
     const existing = await getSessionFromDb(demo.id);
-    const sessionToOpen = existing || demo;
+    const rawSessionToOpen = existing || demo;
+    const migrated = migrateSessionModelOverrides(rawSessionToOpen);
+    const sessionToOpen = migrated.session;
 
     let blob = await getAudioBlobFromDb(demo.id);
     if (!blob) {
       blob = createSynthesizedDemoAudioBlob(180);
       await saveAudioBlobToDb(demo.id, blob);
     }
-    if (!existing) {
-      await saveSessionToDb(demo);
+    if (!existing || migrated.changed) {
+      await saveSessionToDb(sessionToOpen);
     }
 
     await refreshHistory();
+    setActiveSessionHasAudioBlob(Boolean(blob));
     setActiveSession(sessionToOpen);
     setAudioDuration(sessionToOpen.durationSeconds);
     attachAudioUrl(blob);
@@ -252,25 +327,68 @@ export default function App() {
     setView('workspace');
   }, [attachAudioUrl, refreshHistory]);
 
-  // 初次載入讀取歷史紀錄與伺服器環境健康狀態，若帶 ?autostart=1 自動進入範例工作區
+  // 監聽任何 API 回傳 401 或 accessRequired 狀態，顯示存取密碼輸入視窗
   useEffect(() => {
-    refreshHistory();
+    return onAccessChallenge((event) => {
+      setAccessRequired(true);
+      setAccessLocked(Boolean(event.locked));
+      setAccessError(event.error ?? null);
+    });
+  }, []);
+
+  const handleVerifyAccessCode = async (candidateCode: string) => {
+    setIsVerifyingAccess(true);
+    setAccessError(null);
+    try {
+      const res = await verifyAccessCodeApi(candidateCode);
+      if (res.ok) {
+        setAccessRequired(false);
+        setAccessLocked(false);
+        setAccessError(null);
+        setServerHealth(res.health);
+      } else {
+        setAccessRequired(true);
+        setAccessLocked(res.locked);
+        setAccessError(res.error);
+      }
+    } finally {
+      setIsVerifyingAccess(false);
+    }
+  };
+
+  // 初次載入還原歷史紀錄並標記被中斷的課程，同時查詢伺服器環境狀態；若帶 ?autostart=1 自動進入範例工作區
+  useEffect(() => {
+    void restoreHistoryOnStartup();
     fetchServerHealthApi().then((health) => {
-      if (health) setServerHealth(health);
+      if (!health) return;
+      setServerHealth(health);
+      if (health.accessRequired) {
+        setAccessRequired(true);
+        setAccessLocked(Boolean(health.locked));
+      }
     });
     const params = new URLSearchParams(window.location.search);
     if (params.get('autostart') === '1') {
-      handleLoadDemo();
+      void handleLoadDemo();
     }
-  }, [refreshHistory, handleLoadDemo]);
+  }, [restoreHistoryOnStartup, handleLoadDemo]);
 
   const handleOpenHistory = async (id: string) => {
     setUploadError(null);
     const found = await getSessionFromDb(id);
     if (!found) return;
+    const isRunningThis = isProcessing && activeSession?.id === id;
+    const migrated = migrateSessionModelOverrides(found);
+    const recovered = recoverInterruptedSession(migrated.session, isRunningThis);
+    const sessionToOpen = recovered.session;
+    if (migrated.changed || recovered.changed) {
+      await saveSessionToDb(sessionToOpen);
+      await refreshHistory();
+    }
     const blob = await getAudioBlobFromDb(id);
-    setActiveSession(found);
-    setAudioDuration(found.durationSeconds);
+    setActiveSessionHasAudioBlob(Boolean(blob));
+    setActiveSession(sessionToOpen);
+    setAudioDuration(sessionToOpen.durationSeconds);
     attachAudioUrl(blob);
     setActiveTab('transcript');
     setView('workspace');
@@ -327,18 +445,23 @@ export default function App() {
   const handleReattachAudio = async (file: File) => {
     if (!activeSession) return;
     await saveAudioBlobToDb(activeSession.id, file);
+    setActiveSessionHasAudioBlob(true);
     attachAudioUrl(file);
     setUploadError(null);
     if (
       activeSession.error?.code === 'AUDIO_BLOB_MISSING' ||
       activeSession.error?.code === 'AUDIO_DURATION_MISMATCH' ||
+      activeSession.interruptedInfo?.kind === 'upload' ||
       activeSession.serverSessionId
     ) {
       await persistAndSetSession({
         ...activeSession,
         serverSessionId: undefined,
         error: undefined,
-        stageLabel: '已重新掛載本機音檔，可點擊「只重跑失敗片段」繼續處理',
+        stageLabel:
+          activeSession.interruptedInfo?.kind === 'upload'
+            ? '已重新選擇本機音檔，請點擊「重新上傳並繼續」'
+            : '已重新掛載本機音檔，可點擊「只重跑失敗片段」繼續處理',
       });
     }
   };
@@ -599,6 +722,7 @@ export default function App() {
         segments: nextSegments,
         transcript: nextTranscript,
         quotaPause,
+        interruptedInfo: undefined,
         lastPerDayQuotaPause:
           quotaPause.kind === 'per_day'
             ? { since: quotaPause.since, resumeAtMs: quotaPause.resumeAtMs }
@@ -625,6 +749,7 @@ export default function App() {
     let working: LectureSession = {
       ...initialSession,
       quotaPause: undefined,
+      interruptedInfo: undefined,
       error: undefined,
     };
     let autoReuploadCount = 0;
@@ -731,7 +856,7 @@ export default function App() {
             segmentIndex: seg.index,
             fetchStartSeconds: seg.fetchStartSeconds,
             fetchEndSeconds: seg.fetchEndSeconds,
-            model: working.modelOverride,
+            model: working.transcriptionModelOverride,
           });
           activeSegmentStartedAtRef.current = null;
 
@@ -745,7 +870,7 @@ export default function App() {
                   ...s,
                   status: 'done',
                   durationMs: res.durationMs,
-                  modelUsed: res.modelUsed ?? working.modelOverride ?? s.modelUsed,
+                  modelUsed: res.modelUsed ?? working.transcriptionModelOverride ?? s.modelUsed,
                   utterances: res.utterances,
                   error: undefined,
                 }
@@ -849,7 +974,7 @@ export default function App() {
         const { summary } = await generateSummaryApi(
           working.transcript,
           working.title,
-          working.modelOverride,
+          working.analysisModelOverride,
         );
         actualPostDurationsMs.summary = Date.now() - stageStart;
         working = {
@@ -895,7 +1020,7 @@ export default function App() {
           title: working.title,
           count: targetCount,
           difficulty: targetDifficulty,
-          model: working.modelOverride,
+          model: working.analysisModelOverride,
         });
         actualPostDurationsMs.quiz = Date.now() - stageStart;
         working = {
@@ -942,7 +1067,7 @@ export default function App() {
           working.transcript,
           working.title,
           working.summary ?? null,
-          working.modelOverride,
+          working.analysisModelOverride,
         );
         actualPostDurationsMs.critical = Date.now() - stageStart;
         working = {
@@ -975,6 +1100,7 @@ export default function App() {
       status: hasAnyFailed ? 'partial_failed' : 'completed',
       stageLabel: hasAnyFailed ? '部分片段失敗（可單獨重跑失敗片段）' : '全部分析完成',
       quotaPause: undefined,
+      interruptedInfo: undefined,
     };
     await persistAndSetSession(working);
     setIsProcessing(false);
@@ -1028,6 +1154,7 @@ export default function App() {
     setActiveSession(currentSession);
     attachAudioUrl(file);
     await saveAudioBlobToDb(sessionId, file);
+    setActiveSessionHasAudioBlob(true);
 
     try {
       const uploadRes = await uploadAudioWithProgress(file, (pct) => {
@@ -1172,6 +1299,7 @@ export default function App() {
           dlRes.mimeType,
         );
         await saveAudioBlobToDb(sessionId, audioBlob);
+        setActiveSessionHasAudioBlob(true);
         attachAudioUrl(audioBlob);
       } catch {
         // 若瀏覽器暫存空間不足，不阻擋伺服器端繼續轉錄
@@ -1288,11 +1416,15 @@ export default function App() {
   const handleRetryFailedSegments = async () => {
     if (!activeSession || isProcessing) return;
     const failedIndices = activeSession.segments
-      .filter((s) => s.status === 'failed' || s.status === 'pending')
+      .filter((s) => s.status === 'failed' || s.status === 'pending' || s.status === 'processing')
       .map((s) => s.index);
     if (!failedIndices.length) return;
 
-    let sessionToRun = activeSession;
+    let sessionToRun: LectureSession = {
+      ...activeSession,
+      interruptedInfo: undefined,
+      error: undefined,
+    };
     if (sessionToRun.source?.type !== 'youtube' && !sessionToRun.serverSessionId) {
       setIsProcessing(true);
       const ensured = await ensureServerAudio(sessionToRun);
@@ -1306,19 +1438,71 @@ export default function App() {
     await runSegmentsAndAnalysis(sessionToRun, failedIndices);
   };
 
-  // 換用其他模型（只影響後續未完成的段落與分析）
-  const handleSwitchModel = async (modelId: string) => {
+  // 換用其他轉錄模型（僅影響後續未處理的段落）
+  const handleSwitchTranscriptionModel = async (modelId: string) => {
     const current = sessionRef.current;
     if (!current || isProcessing) return;
     const trimmed = modelId.trim();
     if (!trimmed) return;
     await persistAndSetSession({
       ...current,
-      modelOverride: trimmed,
+      modelOverride: undefined,
+      transcriptionModelOverride: trimmed,
     });
   };
 
-  // 額度恢復後（或使用者確認強制）接續處理所有未完成的段落與後續分析
+  // 換用其他分析模型（僅影響之後的重點整理、考題、批改與批判性思考）
+  const handleSwitchAnalysisModel = async (modelId: string) => {
+    const current = sessionRef.current;
+    if (!current || isProcessing) return;
+    const trimmed = modelId.trim();
+    if (!trimmed) return;
+    await persistAndSetSession({
+      ...current,
+      modelOverride: undefined,
+      analysisModelOverride: trimmed,
+    });
+  };
+
+  // 當切換的模型不支援特定功能或不在伺服器允許清單時，一鍵改回預設模型
+  const handleResetDefaultModel = async (target: ModelPurpose | 'both') => {
+    const current = sessionRef.current;
+    if (!current || isProcessing) return;
+
+    const resetTrans = target === 'transcription' || target === 'both';
+    const resetAnalysis = target === 'analysis' || target === 'both';
+
+    if (resetTrans) {
+      setUploadError(null);
+    }
+    if (resetAnalysis) {
+      setSummaryError(null);
+      setQuizError(null);
+      setCriticalError(null);
+    }
+
+    const updatedSegments = resetTrans
+      ? current.segments.map((s) =>
+          s.status === 'failed' &&
+          (s.error?.code === 'MODEL_UNSUPPORTED_FEATURE' ||
+            s.error?.code === 'MODEL_NOT_ALLOWED')
+            ? { ...s, status: 'failed' as const, error: undefined }
+            : s,
+        )
+      : current.segments;
+
+    await persistAndSetSession({
+      ...current,
+      modelOverride: undefined,
+      transcriptionModelOverride: resetTrans ? undefined : current.transcriptionModelOverride,
+      analysisModelOverride: resetAnalysis ? undefined : current.analysisModelOverride,
+      error: undefined,
+      segments: updatedSegments,
+      stageLabel: '已改回預設模型，請點擊按鈕重新執行',
+    });
+  };
+
+  // 額度恢復後（或中斷復原後）接續處理所有未完成的段落與後續分析
   const handleContinueAfterRecovery = async () => {
     const current = sessionRef.current;
     if (!current || isProcessing) return;
@@ -1330,6 +1514,7 @@ export default function App() {
     let sessionToRun: LectureSession = {
       ...current,
       quotaPause: undefined,
+      interruptedInfo: undefined,
       error: undefined,
     };
 
@@ -1348,6 +1533,225 @@ export default function App() {
     }
 
     await runSegmentsAndAnalysis(sessionToRun, pendingIndices);
+  };
+
+  // 逐字稿全部已完成、但在重點整理／出題／批判性思考中斷時，直接補做後續分析
+  const handleContinueInterruptedAnalysis = async () => {
+    const current = sessionRef.current;
+    if (!current || isProcessing) return;
+
+    await runSegmentsAndAnalysis(
+      {
+        ...current,
+        quotaPause: undefined,
+        interruptedInfo: undefined,
+        error: undefined,
+      },
+      [],
+    );
+  };
+
+  // 在上傳或遠端下載途中被中斷時，重新上傳本機音檔或重新下載遠端連結並從頭切段處理
+  const handleRestartInterruptedUpload = async () => {
+    const current = sessionRef.current;
+    if (!current || isProcessing) return;
+
+    setUploadError(null);
+    setSummaryError(null);
+    setQuizError(null);
+    setCriticalError(null);
+
+    if (current.source?.type === 'podcast_url' && current.source.url) {
+      const audioSourceUrl = current.source.url;
+      setIsProcessing(true);
+      setEtaSeconds(null);
+      setActiveSession({
+        ...current,
+        status: 'uploading',
+        uploadPercent: 0,
+        interruptedInfo: undefined,
+        error: undefined,
+        stageLabel: '正在從原連結重新下載音檔至伺服器…',
+      });
+
+      try {
+        const dlRes = await downloadRemoteAudioWithProgress(
+          { audioUrl: audioSourceUrl, fileNameHint: current.fileName || current.title },
+          (info) => {
+            setActiveSession((prev) =>
+              prev && prev.id === current.id
+                ? {
+                    ...prev,
+                    status: 'uploading',
+                    uploadPercent: info.percent,
+                    stageLabel:
+                      info.status === 'probing'
+                        ? '下載完成，正在驗證音檔格式與總長度…'
+                        : info.totalBytes
+                          ? `正在重新下載遠端音檔（${info.percent}% · ${formatBytesZh(info.downloadedBytes)} / ${formatBytesZh(info.totalBytes)}）`
+                          : `正在重新下載遠端音檔（已下載 ${formatBytesZh(info.downloadedBytes)}）`,
+                  }
+                : prev,
+            );
+          },
+        );
+
+        try {
+          const audioBlob = await fetchServerAudioBlob(
+            dlRes.serverSessionId,
+            dlRes.fileSize,
+            dlRes.mimeType,
+          );
+          await saveAudioBlobToDb(current.id, audioBlob);
+          setActiveSessionHasAudioBlob(true);
+          attachAudioUrl(audioBlob);
+        } catch {
+          // 瀏覽器快取失敗不阻擋繼續轉錄
+        }
+
+        const effectiveSegments =
+          current.segments.length > 0 &&
+          !isAudioDurationMismatch(current.durationSeconds, dlRes.durationSeconds, 2)
+            ? current.segments
+            : current.testModeOnlyFirst5Min
+              ? buildSegmentPlan(
+                  Math.min(dlRes.durationSeconds, APP_CONFIG.TEST_MODE_DURATION_SECONDS),
+                  APP_CONFIG.SEGMENT_DURATION_SECONDS,
+                  APP_CONFIG.SEGMENT_OVERLAP_SECONDS,
+                )
+              : dlRes.segments;
+
+        const updatedSession: LectureSession = {
+          ...current,
+          serverSessionId: dlRes.serverSessionId,
+          fileSize: dlRes.fileSize,
+          mimeType: dlRes.mimeType,
+          durationSeconds: dlRes.durationSeconds,
+          segments: effectiveSegments,
+          uploadPercent: 100,
+          status: 'transcribing',
+          interruptedInfo: undefined,
+          error: undefined,
+          stageLabel: '遠端音檔已重新下載就緒，開始分段轉錄…',
+        };
+        setAudioDuration(dlRes.durationSeconds);
+        await persistAndSetSession(updatedSession);
+
+        const remainingIndices = effectiveSegments
+          .filter((s) => s.status !== 'done')
+          .map((s) => s.index);
+        await runSegmentsAndAnalysis(updatedSession, remainingIndices);
+      } catch (err) {
+        const plain =
+          err instanceof ApiClientError
+            ? err.plainError
+            : mapErrorToPlainChinese({
+                message: (err as Error)?.message,
+                stage: '重新下載遠端音檔',
+                fileNameHint: current.fileName,
+              });
+        setUploadError(plain);
+        await persistAndSetSession({
+          ...current,
+          status: 'failed',
+          stageLabel: '重新下載遠端音檔失敗',
+          error: plain,
+        });
+        setIsProcessing(false);
+      }
+      return;
+    }
+
+    const blob = await getAudioBlobFromDb(current.id);
+    if (!blob) {
+      setIsProcessing(true);
+      await ensureServerAudio(current);
+      setIsProcessing(false);
+      return;
+    }
+
+    const file =
+      blob instanceof File
+        ? blob
+        : new File([blob], current.fileName || 'lecture-audio.mp3', {
+            type: current.mimeType || blob.type || 'audio/mpeg',
+          });
+
+    setIsProcessing(true);
+    setEtaSeconds(null);
+    setActiveSession({
+      ...current,
+      status: 'uploading',
+      uploadPercent: 0,
+      interruptedInfo: undefined,
+      error: undefined,
+      stageLabel: '正在從瀏覽器暫存重新上傳音檔…',
+    });
+
+    try {
+      const uploadRes = await uploadAudioWithProgress(file, (pct) => {
+        setActiveSession((prev) =>
+          prev && prev.id === current.id
+            ? {
+                ...prev,
+                status: 'uploading',
+                uploadPercent: pct,
+                stageLabel:
+                  pct < 100 ? `重新上傳音檔中（${pct}%）` : '等待音檔解析與切段就緒…',
+              }
+            : prev,
+        );
+      });
+
+      const effectiveSegments =
+        current.segments.length > 0 &&
+        !isAudioDurationMismatch(current.durationSeconds, uploadRes.durationSeconds, 2)
+          ? current.segments
+          : current.testModeOnlyFirst5Min
+            ? buildSegmentPlan(
+                Math.min(uploadRes.durationSeconds, APP_CONFIG.TEST_MODE_DURATION_SECONDS),
+                APP_CONFIG.SEGMENT_DURATION_SECONDS,
+                APP_CONFIG.SEGMENT_OVERLAP_SECONDS,
+              )
+            : uploadRes.segments;
+
+      const updatedSession: LectureSession = {
+        ...current,
+        source: current.source || { type: 'upload' },
+        serverSessionId: uploadRes.serverSessionId,
+        durationSeconds: uploadRes.durationSeconds,
+        segments: effectiveSegments,
+        uploadPercent: 100,
+        status: 'transcribing',
+        interruptedInfo: undefined,
+        error: undefined,
+        stageLabel: '音檔已重新上傳就緒，開始分段轉錄…',
+      };
+      setAudioDuration(uploadRes.durationSeconds);
+      await persistAndSetSession(updatedSession);
+
+      const remainingIndices = effectiveSegments
+        .filter((s) => s.status !== 'done')
+        .map((s) => s.index);
+      await runSegmentsAndAnalysis(updatedSession, remainingIndices);
+    } catch (err) {
+      const plain =
+        err instanceof ApiClientError
+          ? err.plainError
+          : mapErrorToPlainChinese({
+              message: (err as Error)?.message,
+              stage: '重新上傳並解析音檔',
+              fileNameHint: current.fileName,
+            });
+      setUploadError(plain);
+      await persistAndSetSession({
+        ...current,
+        status: 'failed',
+        stageLabel: '重新上傳或解析失敗',
+        error: plain,
+      });
+      setIsProcessing(false);
+    }
   };
 
   // 「現在重試一次」：只先送 1 筆探測請求（下一段或目前分析階段），成功才繼續剩餘工作
@@ -1417,7 +1821,7 @@ export default function App() {
           segmentIndex: seg.index,
           fetchStartSeconds: seg.fetchStartSeconds,
           fetchEndSeconds: seg.fetchEndSeconds,
-          model: working.modelOverride,
+          model: working.transcriptionModelOverride,
         });
         activeSegmentStartedAtRef.current = null;
 
@@ -1431,7 +1835,7 @@ export default function App() {
                 ...s,
                 status: 'done',
                 durationMs: res.durationMs,
-                modelUsed: res.modelUsed ?? working.modelOverride ?? s.modelUsed,
+                modelUsed: res.modelUsed ?? working.transcriptionModelOverride ?? s.modelUsed,
                 utterances: res.utterances,
                 error: undefined,
               }
@@ -1500,7 +1904,7 @@ export default function App() {
       const { summary } = await generateSummaryApi(
         activeSession.transcript,
         activeSession.title,
-        activeSession.modelOverride,
+        activeSession.analysisModelOverride,
       );
       await persistAndSetSession({
         ...activeSession,
@@ -1546,7 +1950,7 @@ export default function App() {
         count,
         difficulty,
         wrongTopics,
-        model: activeSession.modelOverride,
+        model: activeSession.analysisModelOverride,
       });
       await persistAndSetSession({
         ...activeSession,
@@ -1612,6 +2016,7 @@ export default function App() {
       referenceAnswer: refAns,
       userAnswer,
       conceptTag: question.conceptTag,
+      model: activeSession?.analysisModelOverride,
     });
   };
 
@@ -1625,7 +2030,7 @@ export default function App() {
         activeSession.transcript,
         activeSession.title,
         activeSession.summary ?? null,
-        activeSession.modelOverride,
+        activeSession.analysisModelOverride,
       );
       await persistAndSetSession({
         ...activeSession,
@@ -1670,6 +2075,7 @@ export default function App() {
       question: target.question,
       userResponse,
       transcriptExcerpt: excerpt || activeSession.summary?.oneSentenceSummary || '',
+      model: activeSession.analysisModelOverride,
     });
 
     const updatedQuestions = activeSession.criticalThinking.socraticQuestions.map((sq) =>
@@ -1725,8 +2131,21 @@ export default function App() {
             )}
           </nav>
 
-          {/* Zone 3: 1 Primary CTA */}
-          <div className="shrink-0">
+          {/* Zone 3: Dev Simulate Quota Indicator + Primary CTA */}
+          <div className="flex items-center gap-2 shrink-0">
+            {activeSimulateQuota && (
+              <button
+                type="button"
+                onClick={handleDisableSimulateQuota}
+                data-testid="simulate-quota-badge"
+                aria-label="點擊關閉模擬額度模式"
+                title="點擊關閉模擬額度測試"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 dark:bg-amber-950/60 dark:hover:bg-amber-900/70 dark:text-amber-200 dark:border-amber-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <span>模擬額度：{activeSimulateQuota}</span>
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
             {view === 'workspace' && activeSession && (
               <button
                 type="button"
@@ -1761,9 +2180,14 @@ export default function App() {
             onDeleteHistory={handleDeleteHistory}
             onRetryFailedSegments={handleRetryFailedSegments}
             onReattachAudio={handleReattachAudio}
+            hasLocalAudioBlob={activeSessionHasAudioBlob}
             onContinueAfterRecovery={handleContinueAfterRecovery}
+            onContinueInterruptedAnalysis={handleContinueInterruptedAnalysis}
+            onRestartInterruptedUpload={handleRestartInterruptedUpload}
             onRetryProbeOnce={handleRetryProbeOnce}
-            onSwitchModel={handleSwitchModel}
+            onSwitchTranscriptionModel={handleSwitchTranscriptionModel}
+            onSwitchAnalysisModel={handleSwitchAnalysisModel}
+            onResetDefaultModel={handleResetDefaultModel}
           />
           {activeSession && activeSession.transcript.length > 0 && (
             <div className="max-w-5xl mx-auto px-4 sm:px-6 pb-10">
@@ -1824,9 +2248,26 @@ export default function App() {
                 isProcessing={isProcessing}
                 onContinueAfterRecovery={handleContinueAfterRecovery}
                 onRetryProbeOnce={handleRetryProbeOnce}
-                onSwitchModel={handleSwitchModel}
+                onSwitchTranscriptionModel={handleSwitchTranscriptionModel}
+                onSwitchAnalysisModel={handleSwitchAnalysisModel}
               />
             )}
+
+            {/* 若本課程上次在處理／上傳中途被中斷，顯示白話續跑卡片（不自動啟動） */}
+            {activeSession.interruptedInfo &&
+              !activeSession.quotaPause &&
+              activeSession.status !== 'paused_quota' &&
+              !isProcessing && (
+                <InterruptedSessionCard
+                  session={activeSession}
+                  hasLocalAudioBlob={activeSessionHasAudioBlob}
+                  isProcessing={isProcessing}
+                  onContinueProcessing={handleContinueAfterRecovery}
+                  onContinueAnalysis={handleContinueInterruptedAnalysis}
+                  onRestartInterruptedUpload={handleRestartInterruptedUpload}
+                  onReattachAudio={handleReattachAudio}
+                />
+              )}
 
             {/* 工作區上方：四個分頁導覽與返回 */}
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-4">
@@ -1933,6 +2374,7 @@ export default function App() {
                 onGenerate={handleGenerateSummary}
                 onSeekAndPlay={handleSeekAndPlay}
                 onExportPdf={() => triggerPdfExport('summary')}
+                onResetDefaultModel={() => void handleResetDefaultModel('analysis')}
                 externalVideoId={externalWatchVideoId}
               />
             )}
@@ -1947,6 +2389,7 @@ export default function App() {
                 onSaveAttempt={handleSaveQuizAttempt}
                 onGradeSubjective={handleGradeSubjective}
                 onSeekAndPlay={handleSeekAndPlay}
+                onResetDefaultModel={() => void handleResetDefaultModel('analysis')}
                 externalVideoId={externalWatchVideoId}
               />
             )}
@@ -1959,6 +2402,7 @@ export default function App() {
                 onGenerate={handleGenerateCritical}
                 onSeekAndPlay={handleSeekAndPlay}
                 onAskSocraticFeedback={handleAskSocraticFeedback}
+                onResetDefaultModel={() => void handleResetDefaultModel('analysis')}
                 externalVideoId={externalWatchVideoId}
               />
             )}
@@ -2015,6 +2459,16 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {/* 存取密碼驗證彈窗 */}
+      {accessRequired && (
+        <AccessCodeModal
+          locked={accessLocked}
+          error={accessError}
+          isVerifying={isVerifyingAccess}
+          onSubmit={(code) => void handleVerifyAccessCode(code)}
+        />
       )}
 
       {/* 專供 PDF 列印輸出的隱藏排版區 */}

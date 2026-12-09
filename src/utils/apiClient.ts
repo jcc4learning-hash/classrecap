@@ -15,7 +15,144 @@ import {
   calculateUploadChunks,
   mapErrorToPlainChinese,
   type ServerHealthStatus,
+  type SimulateQuotaKind,
 } from './lectureLogic';
+
+const ACCESS_CODE_SESSION_KEY = 'class_recap_access_code_v1';
+
+export interface AccessChallengeEvent {
+  accessRequired: boolean;
+  locked: boolean;
+  retryAfterSeconds?: number;
+  remainingAttempts?: number;
+  error?: PlainErrorDetail;
+  silentInitialProbe?: boolean;
+}
+
+type AccessChallengeListener = (event: AccessChallengeEvent) => void;
+const accessChallengeListeners = new Set<AccessChallengeListener>();
+
+export function onAccessChallenge(listener: AccessChallengeListener): () => void {
+  accessChallengeListeners.add(listener);
+  return () => {
+    accessChallengeListeners.delete(listener);
+  };
+}
+
+function emitAccessChallenge(event: AccessChallengeEvent): void {
+  for (const listener of accessChallengeListeners) {
+    listener(event);
+  }
+}
+
+export function getStoredAccessCode(): string {
+  try {
+    return window.sessionStorage.getItem(ACCESS_CODE_SESSION_KEY)?.trim() || '';
+  } catch {
+    return '';
+  }
+}
+
+export function setStoredAccessCode(code: string): void {
+  try {
+    const trimmed = code.trim();
+    if (trimmed) {
+      window.sessionStorage.setItem(ACCESS_CODE_SESSION_KEY, trimmed);
+    } else {
+      window.sessionStorage.removeItem(ACCESS_CODE_SESSION_KEY);
+    }
+  } catch {
+    // sessionStorage unavailable
+  }
+}
+
+export function clearStoredAccessCode(): void {
+  try {
+    window.sessionStorage.removeItem(ACCESS_CODE_SESSION_KEY);
+  } catch {
+    // sessionStorage unavailable
+  }
+}
+
+let activeSimulateQuotaHeader: SimulateQuotaKind | null = null;
+
+export function setSimulateQuotaHeader(kind: SimulateQuotaKind | null) {
+  activeSimulateQuotaHeader = kind;
+}
+
+function buildRequestHeaders(
+  extra?: Record<string, string>,
+  accessCodeOverride?: string,
+): Record<string, string> {
+  const headers: Record<string, string> = { ...(extra || {}) };
+  const accessCode = accessCodeOverride !== undefined ? accessCodeOverride.trim() : getStoredAccessCode();
+  if (accessCode) {
+    headers['x-access-code'] = accessCode;
+  }
+  if (activeSimulateQuotaHeader) {
+    headers['x-simulate-quota'] = activeSimulateQuotaHeader;
+  }
+  return headers;
+}
+
+function extractAccessChallengeFromResponse(
+  status: number,
+  rawData: unknown,
+  stage: string,
+  options?: { silentInitialProbe?: boolean; preserveStoredOnFail?: boolean },
+): { isAccessGate: boolean; error?: PlainErrorDetail; event?: AccessChallengeEvent } {
+  const data =
+    rawData && typeof rawData === 'object'
+      ? (rawData as {
+          accessRequired?: boolean;
+          locked?: boolean;
+          retryAfterSeconds?: number;
+          remainingAttempts?: number;
+          error?: PlainErrorDetail;
+        })
+      : undefined;
+
+  const errorCode = data?.error?.code;
+  const isAccessErrorCode =
+    errorCode === 'ACCESS_CODE_REQUIRED' ||
+    errorCode === 'ACCESS_CODE_INVALID' ||
+    errorCode === 'ACCESS_LOCKED';
+
+  const isAccessGate =
+    status === 401 ||
+    Boolean(data?.accessRequired) ||
+    isAccessErrorCode;
+
+  if (!isAccessGate) {
+    return { isAccessGate: false };
+  }
+
+  const locked = Boolean(data?.locked) || errorCode === 'ACCESS_LOCKED';
+  if (!options?.preserveStoredOnFail && status === 401) {
+    clearStoredAccessCode();
+  }
+
+  const plainError =
+    data?.error ||
+    mapErrorToPlainChinese({
+      status,
+      code: locked ? 'ACCESS_LOCKED' : 'ACCESS_CODE_REQUIRED',
+      retryAfterSeconds: data?.retryAfterSeconds,
+      remainingAttempts: data?.remainingAttempts,
+      stage,
+    });
+
+  const event: AccessChallengeEvent = {
+    accessRequired: true,
+    locked,
+    retryAfterSeconds: data?.retryAfterSeconds,
+    remainingAttempts: data?.remainingAttempts,
+    error: options?.silentInitialProbe && !locked ? undefined : plainError,
+    silentInitialProbe: options?.silentInitialProbe,
+  };
+
+  return { isAccessGate: true, error: plainError, event };
+}
 
 export interface UploadAudioResponse {
   serverSessionId: string;
@@ -59,6 +196,13 @@ function sendChunkXhr(params: {
     xhr.setRequestHeader('x-upload-id', params.uploadId);
     xhr.setRequestHeader('x-chunk-index', String(params.chunkIndex));
     xhr.setRequestHeader('x-chunk-offset', String(params.chunkOffset));
+    const accessCode = getStoredAccessCode();
+    if (accessCode) {
+      xhr.setRequestHeader('x-access-code', accessCode);
+    }
+    if (activeSimulateQuotaHeader) {
+      xhr.setRequestHeader('x-simulate-quota', activeSimulateQuotaHeader);
+    }
 
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable) {
@@ -72,21 +216,29 @@ function sendChunkXhr(params: {
         resolve();
         return;
       }
+      const stage = `上傳音檔分塊（第 ${params.chunkIndex + 1} 塊）`;
+      let parsedData: Record<string, unknown> | undefined;
       try {
-        const data = JSON.parse(xhr.responseText || '{}');
-        if (data?.error) {
-          reject(new ApiClientError(data.error));
-          return;
-        }
+        parsedData = JSON.parse(xhr.responseText || '{}');
       } catch {
         // non-JSON response (e.g. proxy 413/502)
+      }
+      const accessCheck = extractAccessChallengeFromResponse(xhr.status, parsedData, stage);
+      if (accessCheck.isAccessGate && accessCheck.error) {
+        if (accessCheck.event) emitAccessChallenge(accessCheck.event);
+        reject(new ApiClientError(accessCheck.error));
+        return;
+      }
+      if (parsedData && typeof parsedData === 'object' && 'error' in parsedData && parsedData.error) {
+        reject(new ApiClientError(parsedData.error as PlainErrorDetail));
+        return;
       }
       reject(
         new ApiClientError(
           mapErrorToPlainChinese({
             status: xhr.status,
             message: xhr.statusText || `HTTP_${xhr.status}`,
-            stage: `上傳音檔分塊（第 ${params.chunkIndex + 1} 塊）`,
+            stage,
             fileNameHint: params.fileName,
           }),
         ),
@@ -188,17 +340,22 @@ async function postJson<T>(
   try {
     const resp = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: buildRequestHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(body),
       signal: controller.signal,
     });
     const data = await resp.json().catch(() => ({}));
+    const accessCheck = extractAccessChallengeFromResponse(resp.status, data, stage);
+    if (accessCheck.isAccessGate && accessCheck.error) {
+      if (accessCheck.event) emitAccessChallenge(accessCheck.event);
+      throw new ApiClientError(accessCheck.error);
+    }
     if (!resp.ok) {
       const plain =
         (data && data.error) ||
         mapErrorToPlainChinese({
           status: resp.status,
-          message: resp.statusText,
+          message: (data && typeof data.message === 'string' && data.message) || resp.statusText,
           stage,
         });
       throw new ApiClientError(plain);
@@ -227,17 +384,24 @@ async function getJson<T>(
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
+    const simHeaders = buildRequestHeaders();
     const resp = await fetch(url, {
       method: 'GET',
+      headers: Object.keys(simHeaders).length ? simHeaders : undefined,
       signal: controller.signal,
     });
     const data = await resp.json().catch(() => ({}));
+    const accessCheck = extractAccessChallengeFromResponse(resp.status, data, stage);
+    if (accessCheck.isAccessGate && accessCheck.error) {
+      if (accessCheck.event) emitAccessChallenge(accessCheck.event);
+      throw new ApiClientError(accessCheck.error);
+    }
     if (!resp.ok) {
       const plain =
         (data && data.error) ||
         mapErrorToPlainChinese({
           status: resp.status,
-          message: resp.statusText,
+          message: (data && typeof data.message === 'string' && data.message) || resp.statusText,
           stage,
         });
       throw new ApiClientError(plain);
@@ -258,10 +422,113 @@ async function getJson<T>(
 }
 
 export async function fetchServerHealthApi(): Promise<ServerHealthStatus | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
   try {
-    return await getJson<ServerHealthStatus>('/api/health', '檢查系統工具與金鑰狀態', 10_000);
+    const hadStoredCode = Boolean(getStoredAccessCode());
+    const headers = buildRequestHeaders();
+    const resp = await fetch('/api/health', {
+      method: 'GET',
+      headers: Object.keys(headers).length ? headers : undefined,
+      signal: controller.signal,
+    });
+    const data = await resp.json().catch(() => ({}));
+    const accessCheck = extractAccessChallengeFromResponse(
+      resp.status,
+      data,
+      '檢查系統工具與金鑰狀態',
+      { silentInitialProbe: !hadStoredCode },
+    );
+    if (accessCheck.isAccessGate) {
+      if (accessCheck.event) emitAccessChallenge(accessCheck.event);
+      return {
+        ffmpeg: true,
+        ffprobe: true,
+        hasApiKey: true,
+        accessRequired: true,
+        locked: accessCheck.event?.locked,
+        retryAfterSeconds: accessCheck.event?.retryAfterSeconds,
+      };
+    }
+    if (!resp.ok) return null;
+    return data as ServerHealthStatus;
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function verifyAccessCodeApi(candidateCode: string): Promise<
+  | { ok: true; health: ServerHealthStatus }
+  | {
+      ok: false;
+      locked: boolean;
+      retryAfterSeconds?: number;
+      remainingAttempts?: number;
+      error: PlainErrorDetail;
+    }
+> {
+  const trimmed = candidateCode.trim();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  try {
+    const headers = buildRequestHeaders(undefined, trimmed);
+    const resp = await fetch('/api/health', {
+      method: 'GET',
+      headers: Object.keys(headers).length ? headers : undefined,
+      signal: controller.signal,
+    });
+    const data = await resp.json().catch(() => ({}));
+    const accessCheck = extractAccessChallengeFromResponse(
+      resp.status,
+      data,
+      '驗證伺服器存取密碼',
+      { preserveStoredOnFail: true },
+    );
+    if (accessCheck.isAccessGate) {
+      clearStoredAccessCode();
+      return {
+        ok: false,
+        locked: Boolean(accessCheck.event?.locked),
+        retryAfterSeconds: accessCheck.event?.retryAfterSeconds,
+        remainingAttempts: accessCheck.event?.remainingAttempts,
+        error:
+          accessCheck.error ||
+          mapErrorToPlainChinese({
+            status: resp.status,
+            code: accessCheck.event?.locked ? 'ACCESS_LOCKED' : 'ACCESS_CODE_INVALID',
+            stage: '驗證伺服器存取密碼',
+          }),
+      };
+    }
+    if (!resp.ok) {
+      return {
+        ok: false,
+        locked: false,
+        error:
+          (data && data.error) ||
+          mapErrorToPlainChinese({
+            status: resp.status,
+            message: resp.statusText,
+            stage: '驗證伺服器存取密碼',
+          }),
+      };
+    }
+    setStoredAccessCode(trimmed);
+    return { ok: true, health: data as ServerHealthStatus };
+  } catch (err) {
+    const isAbort = (err as Error)?.name === 'AbortError';
+    return {
+      ok: false,
+      locked: false,
+      error: mapErrorToPlainChinese({
+        message: isAbort ? 'timeout aborted' : (err as Error)?.message || 'network failure',
+        stage: '驗證伺服器存取密碼',
+      }),
+    };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -377,8 +644,17 @@ export async function fetchServerAudioBlob(
   const chunkBytes = APP_CONFIG.UPLOAD_CHUNK_BYTES;
 
   if (!fileSize || fileSize <= chunkBytes) {
-    const resp = await fetch(url);
+    const headers = buildRequestHeaders();
+    const resp = await fetch(url, {
+      headers: Object.keys(headers).length ? headers : undefined,
+    });
     if (!resp.ok) {
+      const data = await resp.json().catch(() => null);
+      const accessCheck = extractAccessChallengeFromResponse(resp.status, data, '讀取音檔快取');
+      if (accessCheck.isAccessGate && accessCheck.error) {
+        if (accessCheck.event) emitAccessChallenge(accessCheck.event);
+        throw new ApiClientError(accessCheck.error);
+      }
       throw new Error(`HTTP ${resp.status} fetching cached audio`);
     }
     const buf = await resp.arrayBuffer();
@@ -391,9 +667,15 @@ export async function fetchServerAudioBlob(
   while (offset < fileSize) {
     const end = Math.min(fileSize - 1, offset + chunkBytes - 1);
     const resp = await fetch(url, {
-      headers: { Range: `bytes=${offset}-${end}` },
+      headers: buildRequestHeaders({ Range: `bytes=${offset}-${end}` }),
     });
     if (!resp.ok && resp.status !== 206) {
+      const data = await resp.json().catch(() => null);
+      const accessCheck = extractAccessChallengeFromResponse(resp.status, data, '讀取音檔分塊快取');
+      if (accessCheck.isAccessGate && accessCheck.error) {
+        if (accessCheck.event) emitAccessChallenge(accessCheck.event);
+        throw new ApiClientError(accessCheck.error);
+      }
       throw new Error(`HTTP ${resp.status} fetching audio chunk`);
     }
     const buf = await resp.arrayBuffer();
@@ -480,8 +762,10 @@ export async function transcribeSegmentApi(params: {
 }
 
 export async function deleteServerAudioSession(serverSessionId: string): Promise<void> {
+  const headers = buildRequestHeaders();
   await fetch(`/api/audio/session/${encodeURIComponent(serverSessionId)}`, {
     method: 'DELETE',
+    headers: Object.keys(headers).length ? headers : undefined,
   }).catch(() => {});
 }
 
@@ -515,6 +799,7 @@ export async function gradeShortAnswerApi(params: {
   referenceAnswer: string;
   userAnswer: string;
   conceptTag: string;
+  model?: string;
 }): Promise<{ score: number; isCorrect: boolean; feedback: string }> {
   return postJson('/api/analyze/grade-answer', params, 'AI 批改簡答題', 90_000);
 }
@@ -537,6 +822,7 @@ export async function critiqueSocraticApi(params: {
   question: string;
   userResponse: string;
   transcriptExcerpt: string;
+  model?: string;
 }): Promise<{ feedback: string }> {
   return postJson('/api/analyze/socratic-feedback', params, 'AI 蘇格拉底式回饋', 90_000);
 }

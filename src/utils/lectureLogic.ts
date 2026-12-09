@@ -1,4 +1,6 @@
 import type {
+  InterruptedInfo,
+  InterruptedKind,
   LectureSession,
   LectureSource,
   PlainErrorDetail,
@@ -13,6 +15,11 @@ import type {
   TopicGroup,
   TranscriptUtterance,
 } from '../types/lecture';
+import {
+  APP_CONFIG,
+  DEPRECATED_REMOVED_MODELS,
+  MODEL_PRESETS,
+} from '../config/models';
 
 /**
  * 將秒數（數字）格式化為 hh:mm:ss（顯示時使用，內部儲存一律保持秒數）
@@ -246,6 +253,7 @@ export function mergeSegmentTranscripts(segments: SegmentTask[]): TranscriptUtte
  * 依段落主題將連續逐字稿分組，方便閱讀與自動捲動高亮
  */
 export function groupUtterancesByTopic(utterances: TranscriptUtterance[]): TopicGroup[] {
+  if (!Array.isArray(utterances)) return [];
   const groups: TopicGroup[] = [];
   for (const u of utterances) {
     const last = groups[groups.length - 1];
@@ -377,15 +385,20 @@ export interface ServerHealthStatus {
   ffmpeg: boolean;
   ffprobe: boolean;
   hasApiKey: boolean;
+  allowSimulateQuota?: boolean;
+  accessRequired?: boolean;
+  locked?: boolean;
+  retryAfterSeconds?: number;
 }
 
 /**
- * 檢查伺服器健康狀態，回傳給首頁的白話警告訊息；全部正常時回傳 null
+ * 檢查伺服器健康狀態，回傳給首頁的白話警告訊息；全部正常或尚未通過密碼驗證時回傳 null
  */
 export function buildHealthWarningMessage(
   health: ServerHealthStatus | null | undefined,
 ): { missingItems: string[]; message: string } | null {
   if (!health) return null;
+  if (health.accessRequired) return null;
   const missingItems: string[] = [];
   if (!health.ffmpeg) missingItems.push('音訊切段工具（ffmpeg）');
   if (!health.ffprobe) missingItems.push('音訊長度解析工具（ffprobe）');
@@ -750,7 +763,11 @@ export function quotaKindToErrorCode(kind: QuotaErrorKind): string {
 }
 
 export function isPausableQuotaCode(code?: string): boolean {
-  return code === 'QUOTA_PER_DAY' || code === 'QUOTA_SPEND_CAP';
+  return (
+    code === 'QUOTA_PER_DAY' ||
+    code === 'QUOTA_SPEND_CAP' ||
+    code === 'QUOTA_UNKNOWN'
+  );
 }
 
 export function parseRetryDelaySeconds(raw: unknown): number | undefined {
@@ -805,6 +822,7 @@ export interface ExtractedQuotaClues {
   message: string;
   details: unknown[];
   quotaIds: string[];
+  quotaMetrics: string[];
   retryAfterSeconds?: number;
   combinedText: string;
   rawStructure: {
@@ -859,6 +877,7 @@ export function extractQuotaClues(err: unknown): ExtractedQuotaClues {
   }
 
   const quotaIds: string[] = [];
+  const quotaMetrics: string[] = [];
   const detailTextParts: string[] = [];
   let retryAfterSeconds: number | undefined;
 
@@ -872,12 +891,19 @@ export function extractQuotaClues(err: unknown): ExtractedQuotaClues {
     if (c.quotaId && typeof c.quotaId === 'string') {
       quotaIds.push(c.quotaId);
     }
+    if (c.quotaMetric && typeof c.quotaMetric === 'string') {
+      quotaMetrics.push(c.quotaMetric);
+      detailTextParts.push(c.quotaMetric);
+    }
     if (Array.isArray(c.violations)) {
       for (const v of c.violations) {
         if (v && typeof v === 'object') {
           const vo = v as Record<string, unknown>;
           if (typeof vo.quotaId === 'string') quotaIds.push(vo.quotaId);
-          if (typeof vo.quotaMetric === 'string') detailTextParts.push(vo.quotaMetric);
+          if (typeof vo.quotaMetric === 'string') {
+            quotaMetrics.push(vo.quotaMetric);
+            detailTextParts.push(vo.quotaMetric);
+          }
           if (typeof vo.description === 'string') detailTextParts.push(vo.description);
         }
       }
@@ -896,13 +922,20 @@ export function extractQuotaClues(err: unknown): ExtractedQuotaClues {
     if (typeof dObj.reason === 'string') detailTextParts.push(dObj.reason);
     if (typeof dObj.domain === 'string') detailTextParts.push(dObj.domain);
     if (typeof dObj.quotaId === 'string') quotaIds.push(dObj.quotaId);
+    if (typeof dObj.quotaMetric === 'string') {
+      quotaMetrics.push(dObj.quotaMetric);
+      detailTextParts.push(dObj.quotaMetric);
+    }
 
     if (Array.isArray(dObj.violations)) {
       for (const v of dObj.violations) {
         if (!v || typeof v !== 'object') continue;
         const vo = v as Record<string, unknown>;
         if (typeof vo.quotaId === 'string') quotaIds.push(vo.quotaId);
-        if (typeof vo.quotaMetric === 'string') detailTextParts.push(vo.quotaMetric);
+        if (typeof vo.quotaMetric === 'string') {
+          quotaMetrics.push(vo.quotaMetric);
+          detailTextParts.push(vo.quotaMetric);
+        }
         if (typeof vo.description === 'string') detailTextParts.push(vo.description);
         if (typeof vo.subject === 'string') detailTextParts.push(vo.subject);
       }
@@ -910,6 +943,7 @@ export function extractQuotaClues(err: unknown): ExtractedQuotaClues {
   }
 
   const dedupQuotaIds = Array.from(new Set(quotaIds.filter(Boolean)));
+  const dedupQuotaMetrics = Array.from(new Set(quotaMetrics.filter(Boolean)));
   const message = messages[0] || baseMessage || '';
   const combinedText = [
     statusString || '',
@@ -928,6 +962,7 @@ export function extractQuotaClues(err: unknown): ExtractedQuotaClues {
     message,
     details,
     quotaIds: dedupQuotaIds,
+    quotaMetrics: dedupQuotaMetrics,
     retryAfterSeconds,
     combinedText,
     rawStructure: {
@@ -942,11 +977,12 @@ export function extractQuotaClues(err: unknown): ExtractedQuotaClues {
 }
 
 /**
- * 將 Gemini API 429 / RESOURCE_EXHAUSTED 錯誤物件進行多線索分類：
- * - spend_cap：付費方案花費上限已達
- * - per_day：每日請求／額度（RPD）用完
- * - per_minute：每分鐘請求或 token（RPM／TPM）達上限，或 RetryInfo.retryDelay < 120s
- * - unknown_quota：確定是 429 或 RESOURCE_EXHAUSTED 但無法判斷類型
+ * 將 Gemini API 429 / RESOURCE_EXHAUSTED 錯誤物件依嚴格優先序分類：
+ * 1a. 結構化資訊（QuotaFailure.violations[].quotaId / quotaMetric 與 error.message 中的 quotaId 字串）
+ * 1b. 明確花費上限片語（spend cap / spending cap / spending limit / monthly spend / budget cap / spend_cap / QUOTA_SPEND_CAP），
+ *     絕不因單獨出現 billing / cap / budget / plan 誤判為 spend_cap
+ * 1c. 文字線索（per day / daily / RPD → per_day；per minute / RPM / TPM 或 retryDelay 1～120 秒 → per_minute）
+ * 1d. 都不符合 → unknown_quota
  * 非額度相關錯誤回傳 null。
  */
 export function classifyQuotaError(err: unknown): QuotaClassification | null {
@@ -965,9 +1001,9 @@ export function classifyQuotaError(err: unknown): QuotaClassification | null {
     lower.includes('quota') ||
     lower.includes('rate limit') ||
     lower.includes('ratelimit') ||
-    lower.includes('spend cap') ||
-    lower.includes('spending cap') ||
-    lower.includes('budget cap');
+    /spend\s*cap|spending\s*cap|spending\s*limit|monthly\s*spend|budget\s*cap|spend_cap/i.test(
+      clues.combinedText,
+    );
 
   if (!looksLikeQuota) {
     return null;
@@ -975,19 +1011,41 @@ export function classifyQuotaError(err: unknown): QuotaClassification | null {
 
   const quotaId = clues.quotaIds[0];
   const quotaTarget = [quotaId || '', clues.combinedText].join(' | ');
-  const rawHintParts = [
-    clues.statusNumber ? `status=${clues.statusNumber}` : '',
-    clues.statusString ? `statusText=${clues.statusString}` : '',
-    quotaId ? `quotaId=${quotaId}` : '',
-    clues.retryAfterSeconds !== undefined ? `retryDelay=${clues.retryAfterSeconds}s` : '',
-    clues.message ? `message=${clues.message}` : '',
-  ].filter(Boolean);
-  const rawHint = rawHintParts.join(' ; ').slice(0, 1500);
+  const structuredTarget = [...clues.quotaIds, ...clues.quotaMetrics, clues.message].join(' | ');
 
+  const rawHint = [
+    `status: ${clues.statusNumber ?? clues.statusString ?? '未知'}`,
+    `quotaId: ${clues.quotaIds.length ? clues.quotaIds.join(', ') : '無'}`,
+    `retryDelay: ${clues.retryAfterSeconds !== undefined ? `${clues.retryAfterSeconds}s` : '無'}`,
+    `message: ${clues.message || '（無錯誤訊息）'}`,
+  ]
+    .join('\n')
+    .slice(0, 1500);
+
+  // 1a. 先看結構化資訊：violations[].quotaId / quotaMetric 及 error.message 中的 quotaId 字串
+  if (/perday(?:perproject|permodel)?/i.test(structuredTarget)) {
+    return {
+      kind: 'per_day',
+      retryAfterSeconds: clues.retryAfterSeconds,
+      quotaId,
+      rawHint,
+    };
+  }
+
+  if (/perminute(?:perproject|permodel)?|tokensperminute/i.test(structuredTarget)) {
+    return {
+      kind: 'per_minute',
+      retryAfterSeconds: clues.retryAfterSeconds,
+      quotaId,
+      rawHint,
+    };
+  }
+
+  // 1b. 其次才看明確花費上限片語（只接受完整片語或 QUOTA_SPEND_CAP，不因單獨出現 billing/cap/budget/plan 誤判）
   if (
     codeUpper === 'QUOTA_SPEND_CAP' ||
-    /\b(spend|spending|billing|budget|cap|capped)\b/i.test(quotaTarget) ||
-    /spend_cap|billing_cap|budget_cap/i.test(quotaTarget)
+    /\b(spend cap|spending cap|spending limit|monthly spend|budget cap)\b/i.test(quotaTarget) ||
+    /spend_cap/i.test(quotaTarget)
   ) {
     return {
       kind: 'spend_cap',
@@ -997,9 +1055,10 @@ export function classifyQuotaError(err: unknown): QuotaClassification | null {
     };
   }
 
+  // 1c. 其次看文字：per day / daily / RPD → per_day；per minute / RPM / TPM 或 retryDelay 1～120 秒 → per_minute
   if (
     codeUpper === 'QUOTA_PER_DAY' ||
-    /perday|per_day|per\s+day|daily|\brpd\b/i.test(quotaTarget)
+    /\bper\s+day\b|\bdaily\b|\brpd\b/i.test(quotaTarget)
   ) {
     return {
       kind: 'per_day',
@@ -1011,10 +1070,10 @@ export function classifyQuotaError(err: unknown): QuotaClassification | null {
 
   if (
     codeUpper === 'QUOTA_PER_MINUTE' ||
-    /perminute|per_minute|per\s+minute|\brpm\b|\btpm\b/i.test(quotaTarget) ||
+    /\bper\s+minute\b|\brpm\b|\btpm\b/i.test(quotaTarget) ||
     (typeof clues.retryAfterSeconds === 'number' &&
-      clues.retryAfterSeconds > 0 &&
-      clues.retryAfterSeconds < 120)
+      clues.retryAfterSeconds >= 1 &&
+      clues.retryAfterSeconds <= 120)
   ) {
     return {
       kind: 'per_minute',
@@ -1024,6 +1083,7 @@ export function classifyQuotaError(err: unknown): QuotaClassification | null {
     };
   }
 
+  // 1d. 都不符合 → unknown_quota
   return {
     kind: 'unknown_quota',
     retryAfterSeconds: clues.retryAfterSeconds,
@@ -1115,7 +1175,13 @@ export function buildQuotaPauseInfo(
 ): QuotaPauseInfo {
   const kind: QuotaErrorKind =
     plainError.quota?.kind ||
-    (plainError.code === 'QUOTA_SPEND_CAP' ? 'spend_cap' : 'per_day');
+    (plainError.code === 'QUOTA_SPEND_CAP'
+      ? 'spend_cap'
+      : plainError.code === 'QUOTA_UNKNOWN'
+        ? 'unknown_quota'
+        : plainError.code === 'QUOTA_PER_MINUTE'
+          ? 'per_minute'
+          : 'per_day');
   const resumeAtMs =
     kind === 'per_day'
       ? plainError.quota?.resumeAtMs ?? getNextPacificMidnightMs(nowMs)
@@ -1123,8 +1189,12 @@ export function buildQuotaPauseInfo(
 
   const reason =
     kind === 'spend_cap'
-      ? '付費方案的花費上限已達，已暫停處理'
-      : '今日免費額度已用完，已暫停處理';
+      ? '已達花費上限，已暫停處理'
+      : kind === 'unknown_quota'
+        ? '無法確定額度限制類型，已暫停處理'
+        : kind === 'per_minute'
+          ? '請求太密集，已暫停處理'
+          : '今日免費額度已用完，已暫停處理';
 
   return {
     kind,
@@ -1330,6 +1400,8 @@ export function mapErrorToPlainChinese(input: {
   segmentRange?: string;
   fileNameHint?: string;
   nowMs?: number;
+  remainingAttempts?: number;
+  retryAfterSeconds?: number;
 }): PlainErrorDetail {
   const nowMs = input.nowMs ?? Date.now();
   const code = (input.code || (input.status ? `HTTP_${input.status}` : 'UNKNOWN_ERROR')).toUpperCase();
@@ -1526,6 +1598,49 @@ export function mapErrorToPlainChinese(input: {
     };
   }
 
+  if (code === 'ACCESS_LOCKED') {
+    const mins = input.retryAfterSeconds
+      ? Math.max(1, Math.ceil(input.retryAfterSeconds / 60))
+      : 15;
+    return {
+      whatHappened: `存取密碼連續輸入錯誤次數過多，目前 IP 已被暫時鎖定（約需等待 ${mins} 分鐘）`,
+      possibleCause: '同一個網路位址連續輸錯存取密碼達 10 次，系統自動啟動 15 分鐘保護鎖定以防止暴力猜測。',
+      suggestedAction: `請等待約 ${mins} 分鐘鎖定解除後再重新輸入正確的存取密碼；若您忘記密碼，請向伺服器管理者確認 APP_ACCESS_CODE 設定。`,
+      code: 'ACCESS_LOCKED',
+      timestamp,
+      segmentRange: input.segmentRange,
+      rawMessage: msg || `retryAfterSeconds=${input.retryAfterSeconds ?? 900}`,
+    };
+  }
+
+  if (code === 'ACCESS_CODE_INVALID') {
+    const remainHint =
+      typeof input.remainingAttempts === 'number'
+        ? `（還可再試 ${input.remainingAttempts} 次，若連續錯誤 10 次將鎖定 15 分鐘）`
+        : '';
+    return {
+      whatHappened: `存取密碼不正確，無法通過伺服器驗證${remainHint}`,
+      possibleCause: '輸入的密碼與伺服器設定的存取密碼不一致，或不小心多複製了空白字元／大小寫打錯。',
+      suggestedAction: '請確認大小寫後重新輸入存取密碼；若不確定密碼，請詢問提供此服務的管理者。',
+      code: 'ACCESS_CODE_INVALID',
+      timestamp,
+      segmentRange: input.segmentRange,
+      rawMessage: msg || 'ACCESS_CODE_INVALID',
+    };
+  }
+
+  if (code === 'ACCESS_CODE_REQUIRED') {
+    return {
+      whatHappened: '此伺服器需要輸入存取密碼才能使用',
+      possibleCause: '管理者已在伺服器設定存取保護密碼（APP_ACCESS_CODE），尚未驗證前所有分析功能都會暫時擋下。',
+      suggestedAction: '請在「請輸入存取密碼」視窗輸入正確密碼後送出，密碼僅會保存在目前瀏覽器分頁中。',
+      code: 'ACCESS_CODE_REQUIRED',
+      timestamp,
+      segmentRange: input.segmentRange,
+      rawMessage: msg || 'ACCESS_CODE_REQUIRED',
+    };
+  }
+
   if (
     code === 'QUOTA_PER_MINUTE' ||
     code === 'QUOTA_PER_DAY' ||
@@ -1552,13 +1667,13 @@ export function mapErrorToPlainChinese(input: {
     const preservedRaw = msg || classified.rawHint;
 
     if (classified.kind === 'per_minute') {
-      const waitText = classified.retryAfterSeconds
-        ? `約 ${classified.retryAfterSeconds} 秒`
-        : '片刻';
+      const nText = classified.retryAfterSeconds
+        ? String(classified.retryAfterSeconds)
+        : '數十';
       return {
-        whatHappened: `${rangePrefix}${stageText}時，短時間請求次數或資料量太多（每分鐘額度已達上限）`,
+        whatHappened: `${rangePrefix}${stageText}時：請求太密集，稍等約 ${nText} 秒會自動重試。`,
         possibleCause: '同一分鐘內送出了過多請求或 token 量（RPM／TPM）超過限制。',
-        suggestedAction: `系統會自動等待${waitText}後重試，不需要你處理；若數次重試後仍失敗，請稍等 1 分鐘再點重試。`,
+        suggestedAction: `請求太密集，稍等約 ${nText} 秒會自動重試；若數次重試後仍失敗，請稍等 1 分鐘再點重試。`,
         code: 'QUOTA_PER_MINUTE',
         timestamp,
         segmentRange: input.segmentRange,
@@ -1567,6 +1682,7 @@ export function mapErrorToPlainChinese(input: {
           kind: 'per_minute',
           retryAfterSeconds: classified.retryAfterSeconds,
           quotaId: classified.quotaId,
+          rawHint: classified.rawHint,
         },
       };
     }
@@ -1575,10 +1691,10 @@ export function mapErrorToPlainChinese(input: {
       const resumeAtMs = getNextPacificMidnightMs(nowMs);
       const resumeTaipeiStr = formatTaiwanDateTimeZh(resumeAtMs);
       return {
-        whatHappened: `${rangePrefix}${stageText}時，今天的免費額度已用完`,
+        whatHappened: `${rangePrefix}${stageText}時，這個模型今天的免費請求次數用完了`,
         possibleCause:
-          '這個模型的每日免費請求次數（RPD）已達到今日上限，但已經完成的片段與逐字稿都已安全保留。',
-        suggestedAction: `額度預計會在台灣時間 ${resumeTaipeiStr}（美國太平洋時間午夜重置）恢復。你可以選擇等待恢復後繼續、到 Google AI Studio 開通付費額度，或在暫停卡片換用其他模型嘗試。`,
+          '這個模型今天的免費請求次數用完了。每日額度在台灣時間每天 16:00（夏令時間 15:00）重置。你可以切換到其他模型，或到 aistudio.google.com/rate-limit 查看各模型剩餘額度。',
+        suggestedAction: `下次預計重置時間為台灣時間 ${resumeTaipeiStr}；你可以切換到其他模型、到 aistudio.google.com/rate-limit 查看各模型剩餘額度，或點擊「現在重試一次」測試。`,
         code: 'QUOTA_PER_DAY',
         timestamp,
         segmentRange: input.segmentRange,
@@ -1588,17 +1704,18 @@ export function mapErrorToPlainChinese(input: {
           retryAfterSeconds: classified.retryAfterSeconds,
           resumeAtMs,
           quotaId: classified.quotaId,
+          rawHint: classified.rawHint,
         },
       };
     }
 
     if (classified.kind === 'spend_cap') {
       return {
-        whatHappened: `${rangePrefix}${stageText}時，付費方案的花費上限已達`,
+        whatHappened: `${rangePrefix}${stageText}時，已達你在 Google AI Studio 設定的花費上限，請到 Spend 頁面調整`,
         possibleCause:
-          'Google AI Studio 專案所設定的花費上限（Spend Cap／帳單上限）已用完，伺服器暫時停止接受新請求。',
+          '已達你在 Google AI Studio 設定的花費上限，請到 Spend 頁面調整（Google AI Studio Spend Cap／帳單上限）。',
         suggestedAction:
-          '請前往 Google AI Studio 的 Spend 頁面檢查並調高專案花費上限，完成後再回來點擊「現在重試一次」繼續處理。',
+          '請到 Google AI Studio 的 Spend 頁面調整花費上限後，回來點擊「現在重試一次」繼續；若懷疑是誤判，也可先點擊「現在重試一次」確認。',
         code: 'QUOTA_SPEND_CAP',
         timestamp,
         segmentRange: input.segmentRange,
@@ -1607,16 +1724,17 @@ export function mapErrorToPlainChinese(input: {
           kind: 'spend_cap',
           retryAfterSeconds: classified.retryAfterSeconds,
           quotaId: classified.quotaId,
+          rawHint: classified.rawHint,
         },
       };
     }
 
     return {
-      whatHappened: `${rangePrefix}${stageText}時遇到額度限制（429），目前無法判斷確切類型`,
+      whatHappened: `${rangePrefix}${stageText}時遇到額度限制（429），無法確定是哪一種額度，請稍後再試或切換模型`,
       possibleCause:
-        'API 回傳了 429 或 RESOURCE_EXHAUSTED，但回傳內容中缺少明確的額度分類線索（可能是每分鐘限流、每日上限或專案限制）。',
+        'API 回傳了 429 或 RESOURCE_EXHAUSTED，但回傳內容缺少明確線索，無法確定是每分鐘限流、每日免費次數用完或帳戶限制。',
       suggestedAction:
-        '建議先等待 1 分鐘後再點「重試失敗片段」；若仍失敗，請等到隔天額度重置後再試，並可點擊「複製錯誤詳情」保存原始技術訊息以便檢查。',
+        '無法確定是哪一種額度，請稍後再試或切換模型；你也可以點擊「現在重試一次」或「複製錯誤詳情」保存原始資訊檢查。',
       code: quotaCode,
       timestamp,
       segmentRange: input.segmentRange,
@@ -1625,6 +1743,7 @@ export function mapErrorToPlainChinese(input: {
         kind: 'unknown_quota',
         retryAfterSeconds: classified.retryAfterSeconds,
         quotaId: classified.quotaId,
+        rawHint: classified.rawHint,
       },
     };
   }
@@ -1660,7 +1779,7 @@ export function mapErrorToPlainChinese(input: {
     };
   }
 
-  if (lower.includes('max_tokens') || lower.includes('json') || lower.includes('truncated')) {
+  if (lower.includes('max_tokens') || lower.includes('truncated')) {
     return {
       whatHappened: `${rangePrefix}${stageText}時，AI 回傳的文字量超過單次上限而被截斷`,
       possibleCause: '這段 10 分鐘錄音的講話語速非常快、字數過多，導致單次結構化輸出不完整。',
@@ -1702,7 +1821,66 @@ export function mapErrorToPlainChinese(input: {
     };
   }
 
-  if (lower.includes('unsupported') || lower.includes('format') || lower.includes('mime') || lower.includes('ffprobe') || lower.includes('ffmpeg')) {
+  if (
+    code === 'MODEL_NOT_ALLOWED' ||
+    lower.includes('model_not_allowed') ||
+    msg.includes('這個模型不在允許清單內')
+  ) {
+    return {
+      whatHappened: `${rangePrefix}${stageText}無法執行：這個模型不在允許清單內`,
+      possibleCause:
+        '伺服器只允許使用預設清單內的模型，或是管理員已在環境設定（EXTRA_ALLOWED_MODELS）核准的自訂模型。',
+      suggestedAction:
+        '請點擊下方的「改回預設模型」按鈕恢復預設模型，或先在伺服器的 EXTRA_ALLOWED_MODELS 加入此模型名稱並重啟後再試。',
+      code: 'MODEL_NOT_ALLOWED',
+      timestamp,
+      segmentRange: input.segmentRange,
+      rawMessage: msg,
+    };
+  }
+
+  if (lower.includes('unsupported audio format') || lower.includes('ffprobe') || lower.includes('ffmpeg')) {
+    return {
+      whatHappened: `音檔格式無法讀取或轉換（${input.fileNameHint || '上傳檔案'}）`,
+      possibleCause: '檔案副檔名雖正確，但內部編碼損壞、為受 DRM 保護的音訊，或並非支援的 mp3／m4a／wav／aac／ogg／flac 格式。',
+      suggestedAction: '請使用常見轉檔工具將錄音重新輸出為標準 mp3（單聲道或立體聲皆可）後重新上傳。',
+      code: 'UNSUPPORTED_AUDIO_FORMAT',
+      timestamp,
+      segmentRange: input.segmentRange,
+      rawMessage: msg,
+    };
+  }
+
+  const unsupportedFeature =
+    code === 'MODEL_UNSUPPORTED_FEATURE'
+      ? '目前所需的功能'
+      : detectUnsupportedModelFeature(msg, input.status);
+  if (unsupportedFeature) {
+    return {
+      whatHappened: `${rangePrefix}${stageText}失敗：這個模型不支援 ${unsupportedFeature}，請改回預設模型`,
+      possibleCause: `目前選用的替代或自訂模型不具備「${unsupportedFeature}」能力，或此模型名稱無法搭配本功能所需的參數或輸入方式。`,
+      suggestedAction: `請點擊下方的「改回預設模型」按鈕恢復系統預設模型（${APP_CONFIG.TRANSCRIPTION_MODEL}），再重新執行即可繼續。`,
+      code: 'MODEL_UNSUPPORTED_FEATURE',
+      timestamp,
+      segmentRange: input.segmentRange,
+      rawMessage: msg,
+      unsupportedFeature,
+    };
+  }
+
+  if (lower.includes('json')) {
+    return {
+      whatHappened: `${rangePrefix}${stageText}時，AI 回傳的文字格式不完整或被截斷`,
+      possibleCause: '單次輸出的文字量過多或回傳結尾不完整，導致結構化資料解析失敗。',
+      suggestedAction: '請點擊「重試失敗片段」；若連續發生，建議改回預設模型或將該段再細分重試。',
+      code: 'OUTPUT_TRUNCATED',
+      timestamp,
+      segmentRange: input.segmentRange,
+      rawMessage: msg,
+    };
+  }
+
+  if (lower.includes('unsupported') || lower.includes('format') || lower.includes('mime')) {
     return {
       whatHappened: `音檔格式無法讀取或轉換（${input.fileNameHint || '上傳檔案'}）`,
       possibleCause: '檔案副檔名雖正確，但內部編碼損壞、為受 DRM 保護的音訊，或並非支援的 mp3／m4a／wav／aac／ogg／flac 格式。',
@@ -2618,4 +2796,354 @@ export function formatTranscriptSrt(
 
   return `${headerLines.join('\n')}\n\n${blocks.join('\n\n')}\n`;
 }
+
+export type InterruptedDetectionResult =
+  | { interrupted: false }
+  | {
+      interrupted: true;
+      kind: InterruptedKind;
+      doneCount: number;
+      remainingCount: number;
+      totalCount: number;
+      pausedAnalysisStage?: 'summarizing' | 'quizzing' | 'critical';
+    };
+
+/**
+ * 偵測儲存在 IndexedDB 的紀錄是否在上次處理途中被中斷（關閉分頁、重整、電腦睡眠等）。
+ * 注意：paused_quota、completed、failed、partial_failed 以及正在處理中（isProcessingNow）皆不算被中斷。
+ */
+export function detectInterruptedSession(
+  session: LectureSession | null | undefined,
+  isProcessingNow: boolean,
+): InterruptedDetectionResult {
+  if (!session || isProcessingNow) {
+    return { interrupted: false };
+  }
+
+  if (
+    session.status === 'paused_quota' ||
+    session.status === 'completed' ||
+    session.status === 'failed' ||
+    session.status === 'partial_failed'
+  ) {
+    return { interrupted: false };
+  }
+
+  const segments = session.segments || [];
+  const totalCount = segments.length;
+  const doneCount = countCompletedSegments(segments);
+  const remainingCount = Math.max(0, totalCount - doneCount);
+
+  if (session.status === 'uploading' || session.status === 'polling') {
+    return {
+      interrupted: true,
+      kind: 'upload',
+      doneCount,
+      remainingCount,
+      totalCount,
+    };
+  }
+
+  if (segments.some((s) => s.status === 'processing')) {
+    return {
+      interrupted: true,
+      kind: 'transcribing',
+      doneCount,
+      remainingCount,
+      totalCount,
+    };
+  }
+
+  if (session.status === 'transcribing' && segments.some((s) => s.status === 'pending')) {
+    return {
+      interrupted: true,
+      kind: 'transcribing',
+      doneCount,
+      remainingCount,
+      totalCount,
+    };
+  }
+
+  if (
+    totalCount > 0 &&
+    segments.every((s) => s.status === 'done') &&
+    (session.status === 'summarizing' ||
+      session.status === 'quizzing' ||
+      session.status === 'critical')
+  ) {
+    return {
+      interrupted: true,
+      kind: 'analysis',
+      doneCount,
+      remainingCount: 0,
+      totalCount,
+      pausedAnalysisStage: session.status,
+    };
+  }
+
+  return { interrupted: false };
+}
+
+/**
+ * 將偵測為「上次處理被中斷」的紀錄正規化還原：
+ * 把殘留的 processing 片段改回 pending，狀態設為 partial_failed，寫入 interruptedInfo 供 UI 顯示續跑入口。
+ */
+export function recoverInterruptedSession(
+  session: LectureSession,
+  isProcessingNow: boolean,
+  nowMs = Date.now(),
+): {
+  changed: boolean;
+  session: LectureSession;
+  detection: InterruptedDetectionResult;
+} {
+  const detection = detectInterruptedSession(session, isProcessingNow);
+  if (!detection.interrupted) {
+    return { changed: false, session, detection };
+  }
+
+  const recoveredSegments: SegmentTask[] = (session.segments || []).map((seg) =>
+    seg.status === 'processing'
+      ? { ...seg, status: 'pending', error: undefined }
+      : seg,
+  );
+
+  const interruptedInfo: InterruptedInfo = {
+    kind: detection.kind,
+    doneCount: detection.doneCount,
+    remainingCount: detection.remainingCount,
+    totalCount: detection.totalCount,
+    interruptedAt: nowMs,
+    pausedAnalysisStage: detection.pausedAnalysisStage,
+  };
+
+  return {
+    changed: true,
+    detection,
+    session: {
+      ...session,
+      segments: recoveredSegments,
+      status: 'partial_failed',
+      stageLabel: '上次處理被中斷（可能是關閉了頁面或電腦睡眠）',
+      interruptedInfo,
+    },
+  };
+}
+
+export type SimulateQuotaKind = 'per_minute' | 'per_day' | 'spend_cap' | 'unknown';
+
+const VALID_SIMULATE_QUOTA_KINDS = new Set<SimulateQuotaKind>([
+  'per_minute',
+  'per_day',
+  'spend_cap',
+  'unknown',
+]);
+
+export function parseSimulateQuotaParam(search: string): SimulateQuotaKind | null {
+  if (!search) return null;
+  try {
+    const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
+    const raw = params.get('simulateQuota')?.trim().toLowerCase();
+    if (!raw) return null;
+    return VALID_SIMULATE_QUOTA_KINDS.has(raw as SimulateQuotaKind)
+      ? (raw as SimulateQuotaKind)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeModelId(raw?: string): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim().replace(/^models\//i, '');
+  return trimmed || undefined;
+}
+
+/**
+ * 遷移舊版 LectureSession.modelOverride 為 transcriptionModelOverride 與 analysisModelOverride；
+ * 若舊值為已移除的模型（如 gemini-3.5-transcribe）則丟棄並改回預設模型。
+ */
+export function migrateSessionModelOverrides(session: LectureSession): {
+  changed: boolean;
+  session: LectureSession;
+} {
+  const rawLegacy = normalizeModelId(session.modelOverride);
+  const rawTrans = normalizeModelId(session.transcriptionModelOverride);
+  const rawAnalysis = normalizeModelId(session.analysisModelOverride);
+
+  const safeTrans =
+    rawTrans && !DEPRECATED_REMOVED_MODELS.has(rawTrans) ? rawTrans : undefined;
+  const safeAnalysis =
+    rawAnalysis && !DEPRECATED_REMOVED_MODELS.has(rawAnalysis) ? rawAnalysis : undefined;
+
+  let nextTrans = safeTrans;
+  let nextAnalysis = safeAnalysis;
+
+  if (rawLegacy && !DEPRECATED_REMOVED_MODELS.has(rawLegacy)) {
+    if (!nextTrans) nextTrans = rawLegacy;
+    if (!nextAnalysis) nextAnalysis = rawLegacy;
+  }
+
+  const changed =
+    session.modelOverride !== undefined ||
+    nextTrans !== session.transcriptionModelOverride ||
+    nextAnalysis !== session.analysisModelOverride;
+
+  if (!changed) {
+    return { changed: false, session };
+  }
+
+  return {
+    changed: true,
+    session: {
+      ...session,
+      modelOverride: undefined,
+      transcriptionModelOverride: nextTrans,
+      analysisModelOverride: nextAnalysis,
+    },
+  };
+}
+
+/**
+ * 組合伺服器端允許使用的模型白名單（預設模型清單 + EXTRA_ALLOWED_MODELS 環境變數）
+ */
+export function parseAllowedModelsList(extraAllowedRaw?: string): Set<string> {
+  const allowed = new Set<string>([
+    APP_CONFIG.TRANSCRIPTION_MODEL,
+    APP_CONFIG.SUMMARY_MODEL,
+    APP_CONFIG.QUIZ_MODEL,
+    APP_CONFIG.CRITICAL_THINKING_MODEL,
+    ...MODEL_PRESETS.map((p) => p.id),
+  ]);
+
+  if (typeof extraAllowedRaw === 'string' && extraAllowedRaw.trim()) {
+    for (const part of extraAllowedRaw.split(',')) {
+      const cleaned = normalizeModelId(part);
+      if (cleaned && /^[a-zA-Z0-9._-]{3,80}$/.test(cleaned)) {
+        allowed.add(cleaned);
+      }
+    }
+  }
+
+  return allowed;
+}
+
+/**
+ * 檢查並解析請求指定模型是否在伺服器允許白名單內。
+ * 未傳入（undefined / 空字串）時直接回傳預設模型 fallback。
+ */
+export function resolveAllowedModel(
+  rawModel: unknown,
+  fallback: string,
+  extraAllowedRaw?: string,
+): { ok: true; model: string } | { ok: false; requestedModel: string } {
+  if (rawModel === undefined || rawModel === null) {
+    return { ok: true, model: fallback };
+  }
+  if (typeof rawModel !== 'string') {
+    return { ok: false, requestedModel: String(rawModel) };
+  }
+  const cleaned = normalizeModelId(rawModel);
+  if (!cleaned) {
+    return { ok: true, model: fallback };
+  }
+  if (!/^[a-zA-Z0-9._-]{3,80}$/.test(cleaned)) {
+    return { ok: false, requestedModel: cleaned };
+  }
+  const whitelist = parseAllowedModelsList(extraAllowedRaw);
+  if (!whitelist.has(cleaned)) {
+    return { ok: false, requestedModel: cleaned };
+  }
+  return { ok: true, model: cleaned };
+}
+
+/**
+ * 偵測 Gemini API 回傳的「模型不支援特定功能／輸入類型」錯誤，轉成明確功能名稱。
+ */
+export function detectUnsupportedModelFeature(
+  rawMessage: string,
+  status?: number,
+): string | null {
+  const msg = (rawMessage || '').trim();
+  if (!msg) return null;
+  const lower = msg.toLowerCase();
+
+  // 排除本機音檔格式／ffmpeg／額度／連線錯誤
+  if (
+    lower.includes('ffprobe') ||
+    lower.includes('ffmpeg') ||
+    lower.includes('unsupported audio format') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('quota') ||
+    lower.includes('429')
+  ) {
+    return null;
+  }
+
+  const hasUnsupportedSignal =
+    lower.includes('not supported') ||
+    lower.includes('does not support') ||
+    lower.includes('is not enabled') ||
+    lower.includes('unsupported') ||
+    lower.includes('not found for api version') ||
+    (lower.includes('models/') && lower.includes('not found'));
+
+  if (!hasUnsupportedSignal && status !== 400 && status !== 404) {
+    return null;
+  }
+
+  if (
+    (lower.includes('thinking') ||
+      lower.includes('thinking_config') ||
+      lower.includes('thinkingconfig') ||
+      lower.includes('thinking_level') ||
+      lower.includes('thinkinglevel') ||
+      lower.includes('thinking_budget')) &&
+    (hasUnsupportedSignal || lower.includes('invalid') || status === 400)
+  ) {
+    return '思考模式（thinking）';
+  }
+
+  if (
+    (lower.includes('response_schema') ||
+      lower.includes('responseschema') ||
+      lower.includes('response_mime_type') ||
+      lower.includes('responsemimetype') ||
+      lower.includes('structured output') ||
+      lower.includes('json schema') ||
+      lower.includes('json mode')) &&
+    (hasUnsupportedSignal || lower.includes('invalid') || status === 400)
+  ) {
+    return 'JSON 結構化輸出';
+  }
+
+  if (
+    (lower.includes('youtube') ||
+      lower.includes('video') ||
+      lower.includes('audio') ||
+      lower.includes('modality') ||
+      lower.includes('file_data') ||
+      lower.includes('fileuri') ||
+      lower.includes('mime_type') ||
+      lower.includes('mime type')) &&
+    hasUnsupportedSignal
+  ) {
+    return '這種輸入格式（音訊或影片）';
+  }
+
+  if (
+    lower.includes('not supported for generatecontent') ||
+    (lower.includes('model') &&
+      (lower.includes('not found') ||
+        lower.includes('not supported') ||
+        lower.includes('does not exist') ||
+        lower.includes('unsupported')))
+  ) {
+    return '目前的處理請求或此模型名稱';
+  }
+
+  return null;
+}
+
+
 

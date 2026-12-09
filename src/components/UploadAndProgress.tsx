@@ -40,6 +40,7 @@ import {
 import { ApiClientError, resolveSourceUrlApi } from '../utils/apiClient';
 import { loadYoutubeIframeApi, type YTPlayerInstance } from '../utils/youtubeIframeApi';
 import { ErrorCard } from './ErrorCard';
+import { InterruptedSessionCard } from './InterruptedSessionCard';
 import { QuotaPauseCard } from './QuotaPauseCard';
 
 interface UploadAndProgressProps {
@@ -66,9 +67,14 @@ interface UploadAndProgressProps {
   onDeleteHistory: (id: string) => void;
   onRetryFailedSegments: () => void;
   onReattachAudio?: (file: File) => void;
+  hasLocalAudioBlob?: boolean;
   onContinueAfterRecovery: () => void;
+  onContinueInterruptedAnalysis: () => void;
+  onRestartInterruptedUpload: () => void;
   onRetryProbeOnce: () => void;
-  onSwitchModel: (modelId: string) => void;
+  onSwitchTranscriptionModel: (modelId: string) => void;
+  onSwitchAnalysisModel: (modelId: string) => void;
+  onResetDefaultModel?: (target: 'transcription' | 'analysis' | 'both') => void;
 }
 
 export function UploadAndProgress({
@@ -88,9 +94,14 @@ export function UploadAndProgress({
   onDeleteHistory,
   onRetryFailedSegments,
   onReattachAudio,
+  hasLocalAudioBlob = false,
   onContinueAfterRecovery,
+  onContinueInterruptedAnalysis,
+  onRestartInterruptedUpload,
   onRetryProbeOnce,
-  onSwitchModel,
+  onSwitchTranscriptionModel,
+  onSwitchAnalysisModel,
+  onResetDefaultModel,
 }: UploadAndProgressProps) {
   const [sourceTab, setSourceTab] = useState<'file' | 'link'>('file');
   const [isDragging, setIsDragging] = useState(false);
@@ -304,8 +315,14 @@ export function UploadAndProgress({
   const totalSegments = activeSession?.segments.length ?? 0;
   const failedSegments =
     activeSession?.segments.filter((s) => s.status === 'failed') ?? [];
+  const retryableSegments =
+    activeSession?.segments.filter(
+      (s) => s.status === 'failed' || s.status === 'pending',
+    ) ?? [];
   const isQuotaPaused =
     Boolean(activeSession?.quotaPause) || activeSession?.status === 'paused_quota';
+  const isInterrupted =
+    Boolean(activeSession?.interruptedInfo) && !isQuotaPaused;
 
   const overallPercent =
     totalSegments > 0
@@ -827,9 +844,14 @@ export function UploadAndProgress({
           </div>
         )}
 
-        {uploadError && !isQuotaPaused && (
+        {uploadError && !isQuotaPaused && !isInterrupted && (
           <div className="space-y-3">
-            <ErrorCard error={uploadError} />
+            <ErrorCard
+              error={uploadError}
+              onResetDefaultModel={
+                onResetDefaultModel ? () => onResetDefaultModel('both') : undefined
+              }
+            />
             {onReattachAudio &&
               !isProcessing &&
               (uploadError.code === 'AUDIO_BLOB_MISSING' ||
@@ -855,10 +877,14 @@ export function UploadAndProgress({
         )}
       </section>
 
-      {/* 即時處理進度、額度暫停卡片與分段狀態 */}
+      {/* 即時處理進度、額度暫停卡片、上次中斷卡片與分段狀態 */}
       {activeSession &&
         !activeSession.isDemo &&
-        (isProcessing || isQuotaPaused || failedSegments.length > 0 || activeSession.error) && (
+        (isProcessing ||
+          isQuotaPaused ||
+          isInterrupted ||
+          retryableSegments.length > 0 ||
+          activeSession.error) && (
         <section
           aria-label="分析處理進度"
           className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5"
@@ -880,7 +906,7 @@ export function UploadAndProgress({
               </p>
             </div>
 
-            {!isQuotaPaused && (
+            {!isQuotaPaused && !isInterrupted && (
               <div className="text-right space-y-1">
                 <div className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-800 dark:text-slate-200 tabular-nums">
                   <Clock className="w-4 h-4 text-sky-700 dark:text-sky-400" />
@@ -910,7 +936,20 @@ export function UploadAndProgress({
               isProcessing={isProcessing}
               onContinueAfterRecovery={onContinueAfterRecovery}
               onRetryProbeOnce={onRetryProbeOnce}
-              onSwitchModel={onSwitchModel}
+              onSwitchTranscriptionModel={onSwitchTranscriptionModel}
+              onSwitchAnalysisModel={onSwitchAnalysisModel}
+            />
+          )}
+
+          {isInterrupted && !isProcessing && (
+            <InterruptedSessionCard
+              session={activeSession}
+              hasLocalAudioBlob={hasLocalAudioBlob}
+              isProcessing={isProcessing}
+              onContinueProcessing={onContinueAfterRecovery}
+              onContinueAnalysis={onContinueInterruptedAnalysis}
+              onRestartInterruptedUpload={onRestartInterruptedUpload}
+              onReattachAudio={onReattachAudio}
             />
           )}
 
@@ -930,21 +969,21 @@ export function UploadAndProgress({
             </div>
           </div>
 
-          {/* 片段明細與失敗重試 */}
+          {/* 片段明細與失敗／待續重試 */}
           {activeSession.segments.length > 0 && (
             <div className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
                   分段處理狀態（每段完成即寫入 IndexedDB）
                 </span>
-                {failedSegments.length > 0 && !isProcessing && (
+                {retryableSegments.length > 0 && !isProcessing && !isQuotaPaused && (
                   <button
                     type="button"
                     onClick={onRetryFailedSegments}
                     className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium bg-amber-600 hover:bg-amber-700 text-white transition-colors cursor-pointer"
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
-                    只重跑失敗片段（{failedSegments.length} 段）
+                    只重跑失敗片段（{retryableSegments.length} 段）
                   </button>
                 )}
               </div>
@@ -979,6 +1018,7 @@ export function UploadAndProgress({
           )}
 
           {!isQuotaPaused &&
+            !isInterrupted &&
             activeSession.error &&
             !(
               uploadError &&
@@ -986,7 +1026,12 @@ export function UploadAndProgress({
               uploadError.timestamp === activeSession.error.timestamp
             ) && (
               <div className="space-y-3">
-                <ErrorCard error={activeSession.error} />
+                <ErrorCard
+                  error={activeSession.error}
+                  onResetDefaultModel={
+                    onResetDefaultModel ? () => onResetDefaultModel('both') : undefined
+                  }
+                />
                 {onReattachAudio &&
                   !isProcessing &&
                   (activeSession.error.code === 'AUDIO_BLOB_MISSING' ||
@@ -1012,12 +1057,16 @@ export function UploadAndProgress({
             )}
 
           {!isQuotaPaused &&
+            !isInterrupted &&
             failedSegments.map((seg) =>
               seg.error ? (
                 <ErrorCard
                   key={seg.index}
                   error={seg.error}
                   onRetry={!isProcessing ? onRetryFailedSegments : undefined}
+                  onResetDefaultModel={
+                    onResetDefaultModel ? () => onResetDefaultModel('transcription') : undefined
+                  }
                 />
               ) : null,
             )}
@@ -1052,13 +1101,23 @@ export function UploadAndProgress({
                   className="p-4 sm:px-5 flex flex-wrap items-center justify-between gap-4 hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors"
                 >
                   <div className="min-w-0 flex-1 space-y-1">
-                    <button
-                      type="button"
-                      onClick={() => onOpenHistory(item.id)}
-                      className="text-left text-sm sm:text-base font-semibold text-slate-900 dark:text-slate-100 hover:text-sky-700 dark:hover:text-sky-400 transition-colors cursor-pointer truncate block max-w-full"
-                    >
-                      {item.title}
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => onOpenHistory(item.id)}
+                        className="text-left text-sm sm:text-base font-semibold text-slate-900 dark:text-slate-100 hover:text-sky-700 dark:hover:text-sky-400 transition-colors cursor-pointer truncate max-w-full"
+                      >
+                        {item.title}
+                      </button>
+                      {item.interruptedInfo && !item.quotaPause && item.status !== 'completed' && (
+                        <span
+                          data-testid={`history-interrupted-badge-${item.id}`}
+                          className="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-amber-100 dark:bg-amber-900/60 text-amber-900 dark:text-amber-200 border border-amber-300 dark:border-amber-700 shrink-0"
+                        >
+                          ⚠ 已中斷，可繼續
+                        </span>
+                      )}
+                    </div>
                     <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
                       <span className="font-medium text-slate-600 dark:text-slate-300">
                         {formatLectureSourceLabel(item.source, item.title)}

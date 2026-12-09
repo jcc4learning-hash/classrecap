@@ -24,8 +24,10 @@ import {
   mapErrorToPlainChinese,
   secondsToHms,
   type QuotaClassification,
+  type SimulateQuotaKind,
 } from './src/utils/lectureLogic.ts';
 import {
+  assertAllowedModelOrDefault,
   critiqueSocraticResponse,
   generateCriticalThinking,
   generateLectureQuiz,
@@ -42,6 +44,12 @@ import {
   downloadRemoteAudioSafely,
   resolveMediaSourceUrl,
 } from './server/sourceResolver.ts';
+import {
+  AccessRateLimiter,
+  createAccessControlMiddleware,
+  DEFAULT_ACCESS_LOCKOUT_MS,
+  DEFAULT_MAX_ACCESS_FAILURES,
+} from './server/accessControl.ts';
 import { parseYoutubeUrl } from './src/utils/lectureLogic.ts';
 
 const UPLOAD_ROOT = path.resolve(os.tmpdir(), 'lecture-analyzer-uploads');
@@ -95,6 +103,11 @@ const PRESERVED_EXPLICIT_CODES = new Set([
   'QUOTA_PER_DAY',
   'QUOTA_SPEND_CAP',
   'QUOTA_UNKNOWN',
+  'MODEL_NOT_ALLOWED',
+  'MODEL_UNSUPPORTED_FEATURE',
+  'ACCESS_CODE_REQUIRED',
+  'ACCESS_CODE_INVALID',
+  'ACCESS_LOCKED',
 ]);
 
 function toPlainErrorWithStatus(
@@ -120,6 +133,7 @@ function toPlainErrorWithStatus(
   } else if (explicitCode && PRESERVED_EXPLICIT_CODES.has(explicitCode.toUpperCase())) {
     explicitCode = explicitCode.toUpperCase();
     if (explicitCode.startsWith('QUOTA_')) status = 429;
+    if (explicitCode === 'MODEL_NOT_ALLOWED') status = 400;
   } else if (quotaClass || msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
     status = 429;
   } else if (msg.includes('401') || msg.includes('API_KEY_INVALID') || msg.includes('Missing GEMINI_API_KEY')) {
@@ -153,6 +167,112 @@ function sendPlainError(
 ) {
   const { status, plainError } = toPlainErrorWithStatus(err, context);
   res.status(status).json({ error: plainError });
+}
+
+function isSimulateQuotaEnabled(): boolean {
+  return process.env.ALLOW_SIMULATE_QUOTA === 'true';
+}
+
+function buildSimulatedQuotaRawError(kind: SimulateQuotaKind): Record<string, unknown> {
+  if (kind === 'per_minute') {
+    return {
+      status: 429,
+      message:
+        'Quota exceeded for quota metric "Generate content API requests per minute" and limit "GenerateRequestsPerMinutePerProjectPerModel-FreeTier". Please retry in 5s.',
+      details: [
+        {
+          '@type': 'type.googleapis.com/google.rpc.QuotaFailure',
+          violations: [
+            {
+              quotaMetric:
+                'generativelanguage.googleapis.com/generate_content_free_tier_requests',
+              quotaId: 'GenerateRequestsPerMinutePerProjectPerModel-FreeTier',
+            },
+          ],
+        },
+        {
+          '@type': 'type.googleapis.com/google.rpc.RetryInfo',
+          retryDelay: '5s',
+        },
+      ],
+    };
+  }
+
+  if (kind === 'per_day') {
+    return {
+      status: 429,
+      message:
+        'Quota exceeded for quota metric "Generate content API requests per day" and limit "GenerateRequestsPerDayPerProjectPerModel-FreeTier".',
+      details: [
+        {
+          '@type': 'type.googleapis.com/google.rpc.QuotaFailure',
+          violations: [
+            {
+              quotaMetric:
+                'generativelanguage.googleapis.com/generate_content_free_tier_requests',
+              quotaId: 'GenerateRequestsPerDayPerProjectPerModel-FreeTier',
+            },
+          ],
+        },
+      ],
+    };
+  }
+
+  if (kind === 'spend_cap') {
+    return {
+      status: 429,
+      message:
+        'RESOURCE_EXHAUSTED: Project billing spend cap has been reached. Adjust your budget or spending cap in Google AI Studio.',
+      details: [
+        {
+          '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+          reason: 'BILLING_SPEND_CAP_EXCEEDED',
+        },
+      ],
+    };
+  }
+
+  return {
+    status: 429,
+    message: 'RESOURCE_EXHAUSTED',
+    details: [],
+  };
+}
+
+function maybeRespondSimulatedQuota(
+  req: express.Request,
+  res: express.Response,
+  context: { stage: string; segmentRange?: string; fileNameHint?: string },
+): boolean {
+  if (!isSimulateQuotaEnabled()) return false;
+  const rawHeader = req.header('x-simulate-quota')?.trim().toLowerCase();
+  if (
+    rawHeader !== 'per_minute' &&
+    rawHeader !== 'per_day' &&
+    rawHeader !== 'spend_cap' &&
+    rawHeader !== 'unknown'
+  ) {
+    return false;
+  }
+
+  const simulated = buildSimulatedQuotaRawError(rawHeader);
+  const quotaClass = classifyQuotaError(simulated);
+  const enriched = Object.assign(new Error(String(simulated.message || 'RESOURCE_EXHAUSTED')), {
+    status: 429,
+    details: simulated.details,
+    quotaClassification: quotaClass ?? undefined,
+    preservedRawMessage: JSON.stringify({
+      simulated: true,
+      simulateKind: rawHeader,
+      status: simulated.status,
+      message: simulated.message,
+      details: simulated.details,
+    }),
+  });
+
+  console.warn('[gemini-429-quota-simulated]', JSON.stringify({ stage: context.stage, kind: rawHeader }));
+  sendPlainError(res, enriched, context);
+  return true;
 }
 
 interface PendingChunkUpload {
@@ -274,7 +394,20 @@ async function startServer() {
   cleanupTimer.unref();
 
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '25mb' }));
+
+  const accessLimiter = new AccessRateLimiter(
+    DEFAULT_MAX_ACCESS_FAILURES,
+    DEFAULT_ACCESS_LOCKOUT_MS,
+  );
+  app.use(
+    '/api',
+    createAccessControlMiddleware({
+      getExpectedCode: () => process.env.APP_ACCESS_CODE,
+      limiter: accessLimiter,
+    }),
+  );
 
   // 0. 系統環境健康檢查（不回傳金鑰內容）
   app.get('/api/health', (_req, res) => {
@@ -283,6 +416,8 @@ async function startServer() {
       ffmpeg: tools.ffmpeg,
       ffprobe: tools.ffprobe,
       hasApiKey: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      allowSimulateQuota: isSimulateQuotaEnabled(),
+      accessRequired: false,
     });
   });
 
@@ -706,6 +841,19 @@ async function startServer() {
     const requestedModel = typeof model === 'string' && model.trim() ? model.trim() : undefined;
     const segmentRange = `第 ${segIdx + 1} 段（${secondsToHms(startNum)}–${secondsToHms(endNum)}）`;
 
+    if (maybeRespondSimulatedQuota(req, res, { stage: '轉錄', segmentRange })) {
+      return;
+    }
+
+    if (requestedModel) {
+      try {
+        assertAllowedModelOrDefault(requestedModel, APP_CONFIG.TRANSCRIPTION_MODEL);
+      } catch (err) {
+        sendPlainError(res, err, { stage: '轉錄', segmentRange });
+        return;
+      }
+    }
+
     const isYoutubeSource = source?.type === 'youtube' && typeof source?.url === 'string';
     let dedupKey = '';
     let jobSessionKey = '';
@@ -906,6 +1054,9 @@ async function startServer() {
 
   // 4. 產生重點整理（支援兩階段長文摘要）
   app.post('/api/analyze/summary', async (req, res) => {
+    if (maybeRespondSimulatedQuota(req, res, { stage: '產生重點整理' })) {
+      return;
+    }
     try {
       const { utterances, title, model } = req.body || {};
       if (!Array.isArray(utterances) || utterances.length === 0) {
@@ -930,6 +1081,9 @@ async function startServer() {
 
   // 5. 產生模擬考題與記憶卡
   app.post('/api/analyze/quiz', async (req, res) => {
+    if (maybeRespondSimulatedQuota(req, res, { stage: '產生模擬考題' })) {
+      return;
+    }
     try {
       const { utterances, summary, title, count, difficulty, wrongTopics, model } = req.body || {};
       if (!Array.isArray(utterances) || utterances.length === 0) {
@@ -959,12 +1113,13 @@ async function startServer() {
   // 6. 批改簡答題／情境題
   app.post('/api/analyze/grade-answer', async (req, res) => {
     try {
-      const { question, referenceAnswer, userAnswer, conceptTag } = req.body || {};
+      const { question, referenceAnswer, userAnswer, conceptTag, model } = req.body || {};
       const graded = await gradeShortAnswer({
         question: String(question || ''),
         referenceAnswer: String(referenceAnswer || ''),
         userAnswer: String(userAnswer || ''),
         conceptTag: String(conceptTag || '核心概念'),
+        modelOverride: typeof model === 'string' ? model : undefined,
       });
       res.json(graded);
     } catch (err) {
@@ -974,6 +1129,9 @@ async function startServer() {
 
   // 7. 產生批判性思考與蘇格拉底提問
   app.post('/api/analyze/critical', async (req, res) => {
+    if (maybeRespondSimulatedQuota(req, res, { stage: '產生批判性思考' })) {
+      return;
+    }
     try {
       const { utterances, title, summary, model } = req.body || {};
       if (!Array.isArray(utterances) || utterances.length === 0) {
@@ -1000,11 +1158,12 @@ async function startServer() {
   // 8. 蘇格拉底提問 AI 邏輯回饋
   app.post('/api/analyze/socratic-feedback', async (req, res) => {
     try {
-      const { question, userResponse, transcriptExcerpt } = req.body || {};
+      const { question, userResponse, transcriptExcerpt, model } = req.body || {};
       const result = await critiqueSocraticResponse({
         question: String(question || ''),
         userResponse: String(userResponse || ''),
         transcriptExcerpt: String(transcriptExcerpt || ''),
+        modelOverride: typeof model === 'string' ? model : undefined,
       });
       res.json(result);
     } catch (err) {
